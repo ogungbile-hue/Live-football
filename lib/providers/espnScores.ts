@@ -162,7 +162,6 @@ function matchesEspnEvent(match: Match, espn: EspnEventData): boolean {
 
 export async function enrichMatchesWithLiveScores(matches: Match[]): Promise<Match[]> {
   const espnEvents = await fetchEspnLiveScoreboards();
-  const matchedEspnIds = new Set<string>();
   const now = Date.now();
 
   const enriched: Match[] = [];
@@ -181,7 +180,6 @@ export async function enrichMatchesWithLiveScores(matches: Match[]): Promise<Mat
     const espn = espnEvents.find(e => matchesEspnEvent(base, e));
 
     if (espn) {
-      matchedEspnIds.add(espn.id);
 
       // Determine correct home/away alignment
       const isReversed = (teamSimilarity(base.homeTeam.name, espn.awayTeam.displayName) >= 1.0) &&
@@ -203,6 +201,11 @@ export async function enrichMatchesWithLiveScores(matches: Match[]): Promise<Mat
         if (badge) base.awayTeam.badge = badge;
       }
 
+      // Sync authoritative UTC kickoff timestamp from ESPN
+      if (espn.kickoffTime) {
+        base.timestamp = espn.kickoffTime;
+      }
+
       // Live status, clock, and detail
       if (espn.state === 'in') {
         base.status = 'live';
@@ -210,80 +213,52 @@ export async function enrichMatchesWithLiveScores(matches: Match[]): Promise<Mat
         base.currentMinuteNumber = espn.clock > 0 ? Math.floor(espn.clock / 60) : (espn.detail.includes('HT') ? 45 : 60);
         base.note = '🔴 LIVE';
       } else if (espn.state === 'post') {
-        base.status = 'finished' as any;
+        base.status = 'finished';
         base.currentMinute = espn.detail.toLowerCase().includes('post') ? 'Postponed' : 'FT';
         base.currentMinuteNumber = 90;
         base.note = espn.detail.toLowerCase().includes('post') ? 'Postponed' : 'FT';
       } else if (espn.state === 'pre') {
-        base.status = 'upcoming';
-        base.currentMinute = '';
-        base.currentMinuteNumber = -1;
+        // Keep match live if upstream already activated real pre-match / early kickoff streams within 25m of kickoff
+        const minsUntilKickoff = (espn.kickoffTime - now) / 60000;
+        const hasRealStreams = (base.sources || []).some(s => !s.isPlaceholder);
+        if (base.status === 'live' && hasRealStreams && minsUntilKickoff <= 25) {
+          base.status = 'live';
+          base.currentMinute = minsUntilKickoff > 0 ? 'PRE-MATCH' : 'LIVE';
+          base.currentMinuteNumber = 0;
+          base.note = '🔴 LIVE';
+        } else {
+          base.status = 'upcoming';
+          base.currentMinute = '';
+          base.currentMinuteNumber = -1;
+        }
       }
     } else {
-      // Unmatched match: check kickoff time sanity
-      const kickoffTime = base.timestamp ? new Date(base.timestamp).getTime() : 0;
-      const diffMinutes = kickoffTime ? Math.floor((now - kickoffTime) / 60000) : -1;
-
-      if (kickoffTime && diffMinutes > 125) {
-        // Match already completed
-        base.status = 'finished' as any;
-        base.currentMinute = 'FT';
+      // Unmatched match: respect explicit finished status and check kickoff time sanity
+      if (base.status === 'finished') {
+        base.currentMinute = base.currentMinute || 'FT';
         base.currentMinuteNumber = 90;
-      } else if (kickoffTime && diffMinutes >= 0 && diffMinutes <= 125) {
-        if (base.status === 'live' || (base.sources && base.sources.length > 0)) {
-          base.status = 'live';
-          if (!base.currentMinute || base.currentMinute === 'LIVE') {
-            base.currentMinute = diffMinutes <= 90 ? `${diffMinutes}'` : '90+';
-            base.currentMinuteNumber = diffMinutes;
+      } else {
+        const kickoffTime = base.timestamp ? new Date(base.timestamp).getTime() : 0;
+        const diffMinutes = kickoffTime ? Math.floor((now - kickoffTime) / 60000) : -1;
+
+        if (kickoffTime && diffMinutes > 135) {
+          // Match already completed
+          base.status = 'finished';
+          base.currentMinute = 'FT';
+          base.currentMinuteNumber = 90;
+        } else if (kickoffTime && diffMinutes >= 0 && diffMinutes <= 135) {
+          if (base.status === 'live' || (base.sources && base.sources.length > 0)) {
+            base.status = 'live';
+            if (!base.currentMinute || base.currentMinute === 'LIVE') {
+              base.currentMinute = diffMinutes <= 90 ? `${diffMinutes}'` : '90+';
+              base.currentMinuteNumber = diffMinutes;
+            }
           }
         }
       }
     }
 
     enriched.push(base);
-  }
-
-  // 3. Inject top-tier live matches from ESPN that are currently active if they aren't already present
-  const liveEspnEvents = espnEvents.filter(e => e.state === 'in' && !matchedEspnIds.has(e.id));
-
-  for (const espn of liveEspnEvents) {
-    const tournamentMeta = normalizeTournament(espn.leagueName || 'Football', espn.leagueLogo);
-    // Only inject recognizable major tournaments (tier 0-3) to avoid obscure clutter
-    if (tournamentMeta.priority > 3) continue;
-
-    const slug = `${espn.homeTeam.name}-${espn.awayTeam.name}`
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '');
-
-    enriched.push({
-      id: `espn-${espn.id}`,
-      title: `${espn.homeTeam.displayName} vs ${espn.awayTeam.displayName}`,
-      sport: 'football',
-      status: 'live',
-      timestamp: espn.kickoffTime || Date.now(),
-      tournament: tournamentMeta.name,
-      country: tournamentMeta.country,
-      priority: tournamentMeta.priority,
-      homeTeam: {
-        name: espn.homeTeam.displayName,
-        badge: espn.homeTeam.logo || '',
-      },
-      awayTeam: {
-        name: espn.awayTeam.displayName,
-        badge: espn.awayTeam.logo || '',
-      },
-      leagueLogo: tournamentMeta.logo || espn.leagueLogo || '',
-      poster: '',
-      venue: '',
-      note: '🔴 LIVE',
-      sources: [],
-      fallbackChannels: [],
-      currentMinute: espn.detail || espn.displayClock || 'LIVE',
-      currentMinuteNumber: espn.clock > 0 ? Math.floor(espn.clock / 60) : 45,
-      homeScore: espn.homeTeam.score,
-      awayScore: espn.awayTeam.score,
-    });
   }
 
   return enriched;

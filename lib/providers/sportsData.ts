@@ -5,13 +5,22 @@ import { StreamProvider } from './types';
 import { fetchWithTimeout } from './baseProvider';
 import { teamsMatch, getLeaguePriority, getCountryForLeague } from '../utils/matching';
 import { getCacheManager } from '../cache/cacheManager';
+import {
+  sanitizeStreamUrl,
+  sanitizeClearKeyDrm,
+  isPlaceholderStreamUrl,
+  detectStreamTypeFromUrl,
+} from '../streamProxy';
 import logger from '../logger';
 
+// Raw GitHub FIRST so live stream updates are never delayed by jsDelivr's 12-24h CDN cache.
 const SPORTS_DATA_ENDPOINTS = [
-  'https://cdn.jsdelivr.net/gh/sm-monirulislam/Upcoming-and-Live-Sports-Data@main/Sports_data.json',
   'https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/Sports_data.json',
+  'https://cdn.jsdelivr.net/gh/sm-monirulislam/Upcoming-and-Live-Sports-Data@main/Sports_data.json',
 ];
 const TIMEOUT_MS = 10000;
+const PREMIUM_NETWORK_REGEX =
+  /PEACOCK|NBC|SKY|FUBO|TNT|BEIN|PARAMOUNT|SUPERSPORT|DAZN|CANAL|OPTUS|PREMIER|ESPN|TSN|CBS|FOX|STAN|EUROSPORT|NOVA|SPORTDIGITAL|SETANTA/i;
 
 interface RawStream {
   channel_name?: string;
@@ -38,21 +47,144 @@ interface RawSportsEvent {
   streams?: RawStream[];
 }
 
+/**
+ * Parse Sports_data.json kickoff timestamps (Bangladesh Time, UTC+6) into UTC epoch ms.
+ * Supports:
+ *   - "2026-12-27 02:00:00 AM" (YYYY-MM-DD hh:mm:ss A)
+ *   - "2026-12-27 14:00:00"    (YYYY-MM-DD HH:mm:ss)
+ *   - "07/11/2026 06:30:00 PM" (DD/MM/YYYY hh:mm:ss A)
+ *   - "07/11/2026 18:30:00"    (DD/MM/YYYY HH:mm:ss)
+ *   - ISO 8601 strings with explicit timezone offset / Z
+ */
 export function parseSportsDataKickoff(timeStr?: string): number {
   if (!timeStr) return Date.now();
-  // Format: "07/11/2026 06:30:00 PM" (DD/MM/YYYY hh:mm:ss A) in BD time (UTC+6)
-  const parts = timeStr.match(/(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+([AP]M)/i);
-  if (!parts) {
-    const d = new Date(timeStr);
+  const trimmed = timeStr.trim();
+
+  // ISO 8601 with explicit timezone (e.g. 2026-12-26T20:00:00Z or +06:00)
+  if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const parsed = Date.parse(trimmed);
+    if (!isNaN(parsed)) return parsed;
+  }
+
+  let year: number;
+  let month: number;
+  let day: number;
+  let hours: number;
+  let mins: number;
+  let secs: number;
+  let meridiem: string | undefined;
+
+  // Format 1: YYYY-MM-DD hh:mm:ss [AM|PM]
+  const ymd = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s+([AP]M))?$/i);
+  // Format 2: DD/MM/YYYY hh:mm:ss [AM|PM]
+  const dmy = !ymd
+    ? trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s+([AP]M))?$/i)
+    : null;
+
+  if (ymd) {
+    year = parseInt(ymd[1], 10);
+    month = parseInt(ymd[2], 10);
+    day = parseInt(ymd[3], 10);
+    hours = parseInt(ymd[4], 10);
+    mins = parseInt(ymd[5], 10);
+    secs = ymd[6] ? parseInt(ymd[6], 10) : 0;
+    meridiem = ymd[7];
+  } else if (dmy) {
+    day = parseInt(dmy[1], 10);
+    month = parseInt(dmy[2], 10);
+    year = parseInt(dmy[3], 10);
+    hours = parseInt(dmy[4], 10);
+    mins = parseInt(dmy[5], 10);
+    secs = dmy[6] ? parseInt(dmy[6], 10) : 0;
+    meridiem = dmy[7];
+  } else {
+    const d = new Date(trimmed);
     return isNaN(d.getTime()) ? Date.now() : d.getTime();
   }
-  const [_, day, month, year, hoursStr, mins, secs, meridiem] = parts;
-  let hours = parseInt(hoursStr, 10);
-  if (meridiem.toUpperCase() === 'PM' && hours < 12) hours += 12;
-  if (meridiem.toUpperCase() === 'AM' && hours === 12) hours = 0;
-  // Convert from BD (UTC+6) to UTC epoch
-  const utcHours = hours - 6;
-  return new Date(Date.UTC(parseInt(year, 10), parseInt(month, 10) - 1, parseInt(day, 10), utcHours, parseInt(mins, 10), parseInt(secs, 10))).getTime();
+
+  if (meridiem) {
+    const upper = meridiem.toUpperCase();
+    if (upper === 'PM' && hours < 12) hours += 12;
+    if (upper === 'AM' && hours === 12) hours = 0;
+  }
+
+  // Convert Bangladesh Time (UTC+6) to UTC epoch
+  return Date.UTC(year, month - 1, day, hours - 6, mins, secs);
+}
+
+interface NormalizedRawStream {
+  name: string;
+  url: string;
+  quality: string;
+  streamType: ReturnType<typeof detectStreamTypeFromUrl>;
+  isPlaceholder: boolean;
+  drm?: { kid: string; key: string };
+  headers?: Record<string, string>;
+}
+
+function normalizeEventStreams(rawStreams?: RawStream[]): NormalizedRawStream[] {
+  const seen = new Set<string>();
+  const normalized: NormalizedRawStream[] = [];
+
+  for (const s of rawStreams || []) {
+    const cleanUrl = sanitizeStreamUrl(s.stream_url);
+    if (!cleanUrl) continue;
+
+    const lowerUrl = cleanUrl.toLowerCase();
+    if (lowerUrl.includes('v3.cdnlive.tv') || lowerUrl.includes('watchfooty')) continue;
+    if (seen.has(cleanUrl)) continue;
+    seen.add(cleanUrl);
+
+    const streamType = detectStreamTypeFromUrl(cleanUrl);
+    const isPlaceholder = isPlaceholderStreamUrl(cleanUrl);
+    const rawName = (s.channel_name || '').trim();
+    const drm = sanitizeClearKeyDrm(s.kid, s.key);
+    const headers: Record<string, string> = {};
+    if (s.user_agent?.trim()) headers['User-Agent'] = s.user_agent.trim();
+    if (s.referer?.trim()) headers['Referer'] = s.referer.trim();
+
+    const quality = rawName.toUpperCase().includes('FHD')
+      ? 'FHD'
+      : rawName.toUpperCase().includes('HD') || rawName.toUpperCase().includes('AQ')
+        ? 'HD'
+        : 'SD';
+
+    normalized.push({
+      name: rawName || `82 Server ${normalized.length + 1} (${streamType.toUpperCase()})`,
+      url: cleanUrl,
+      quality,
+      streamType,
+      isPlaceholder,
+      drm,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
+    });
+  }
+
+  // Drop placeholder bumpers whenever real live streams are present
+  const realStreams = normalized.filter((s) => !s.isPlaceholder);
+  const effective = realStreams.length > 0 ? realStreams : normalized;
+
+  // Baseline heuristic order (refined further by live health probing in streamEngine)
+  effective.sort((a, b) => {
+    if (a.isPlaceholder !== b.isPlaceholder) return a.isPlaceholder ? 1 : -1;
+
+    const aHttps = a.url.startsWith('https://') ? 0 : 1;
+    const bHttps = b.url.startsWith('https://') ? 0 : 1;
+    if (aHttps !== bHttps) return aHttps - bHttps;
+
+    const aAiv = a.url.includes('aiv-cdn.net') || a.url.includes('antik.sk') ? 0 : 1;
+    const bAiv = b.url.includes('aiv-cdn.net') || b.url.includes('antik.sk') ? 0 : 1;
+    if (aAiv !== bAiv) return aAiv - bAiv;
+
+    const aPrem = PREMIUM_NETWORK_REGEX.test(a.name) ? 0 : 1;
+    const bPrem = PREMIUM_NETWORK_REGEX.test(b.name) ? 0 : 1;
+    if (aPrem !== bPrem) return aPrem - bPrem;
+
+    const typeRank = (t: string) => (t === 'dash' || t === 'hls' ? 0 : t === 'mp4' ? 1 : t === 'flv' ? 2 : 3);
+    return typeRank(a.streamType) - typeRank(b.streamType);
+  });
+
+  return effective;
 }
 
 export class SportsDataProvider implements StreamProvider {
@@ -61,53 +193,63 @@ export class SportsDataProvider implements StreamProvider {
 
   async fetchRawEvents(): Promise<RawSportsEvent[]> {
     const cache = getCacheManager();
-    return cache.swr('sportsdata_raw_events', async () => {
-      let lastErr: any = null;
-      for (const endpoint of SPORTS_DATA_ENDPOINTS) {
+    return cache.swr(
+      'sportsdata_raw_events_v2',
+      async () => {
+        let lastErr: any = null;
+        for (const endpoint of SPORTS_DATA_ENDPOINTS) {
+          try {
+            const data = await fetchWithTimeout(endpoint, TIMEOUT_MS);
+            if (data && Array.isArray(data.matches)) {
+              const football = data.matches.filter(
+                (m: RawSportsEvent) => (m.Category || '').toLowerCase() === 'football'
+              );
+              if (football.length > 0) {
+                // Best-effort local disk cache for Node dev/offline resilience (silently skipped on read-only edge runtimes)
+                try {
+                  const cachePath = path.join(process.cwd(), 'data', 'sports_data_cache.json');
+                  fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+                  fs.writeFile(cachePath, JSON.stringify(data), () => {});
+                } catch {}
+                return football;
+              }
+            }
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        logger.error('All SportsData endpoints failed, checking memory fallback', lastErr);
+        const existing = await cache.get<RawSportsEvent[]>('sportsdata_raw_events_v2');
+        if (existing && existing.length > 0) {
+          logger.warn('Returning previously cached SportsData events due to fetch failure');
+          return existing;
+        }
+
+        // Check local persistent disk fallback cache
         try {
-          const data = await fetchWithTimeout(endpoint, TIMEOUT_MS);
-          if (data && Array.isArray(data.matches)) {
-            const football = data.matches.filter((m: RawSportsEvent) => (m.Category || '').toLowerCase() === 'football');
-            if (football.length > 0) {
-              // Asynchronously save to local disk cache for complete offline resilience
-              try {
-                const cachePath = path.join(process.cwd(), 'data', 'sports_data_cache.json');
-                fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-                fs.writeFile(cachePath, JSON.stringify(data), () => {});
-              } catch (e) {}
-              return football;
+          const cachePath = path.join(process.cwd(), 'data', 'sports_data_cache.json');
+          if (fs.existsSync(cachePath)) {
+            const raw = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
+            if (raw && Array.isArray(raw.matches)) {
+              const diskFootball = raw.matches.filter(
+                (m: RawSportsEvent) => (m.Category || '').toLowerCase() === 'football'
+              );
+              if (diskFootball.length > 0) {
+                logger.warn('Loaded SportsData fallback events from local disk cache', {
+                  count: diskFootball.length,
+                });
+                return diskFootball;
+              }
             }
           }
-        } catch (err) {
-          lastErr = err;
+        } catch (diskErr) {
+          logger.error('Failed loading SportsData disk cache', diskErr);
         }
-      }
-      logger.error('All SportsData endpoints failed, checking memory fallback', lastErr);
-      const existing = await cache.get<RawSportsEvent[]>('sportsdata_raw_events');
-      if (existing && existing.length > 0) {
-        logger.warn('Returning previously cached SportsData events due to fetch failure');
-        return existing;
-      }
 
-      // Check local persistent disk fallback cache
-      try {
-        const cachePath = path.join(process.cwd(), 'data', 'sports_data_cache.json');
-        if (fs.existsSync(cachePath)) {
-          const raw = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
-          if (raw && Array.isArray(raw.matches)) {
-            const diskFootball = raw.matches.filter((m: RawSportsEvent) => (m.Category || '').toLowerCase() === 'football');
-            if (diskFootball.length > 0) {
-              logger.warn('Loaded SportsData fallback events from local disk cache', { count: diskFootball.length });
-              return diskFootball;
-            }
-          }
-        }
-      } catch (diskErr) {
-        logger.error('Failed loading SportsData disk cache', diskErr);
-      }
-
-      return [];
-    }, 300);
+        return [];
+      },
+      45
+    );
   }
 
   async fetchMatches(): Promise<Match[]> {
@@ -116,46 +258,25 @@ export class SportsDataProvider implements StreamProvider {
 
     return events.map((event, eventIdx) => {
       const info = event.eventInfo || {};
-      const teamA = (info.teamA || event.event_name.split(' Vs ')[0] || 'Home').trim();
-      const teamB = (info.teamB || event.event_name.split(' Vs ')[1] || 'Away').trim();
+      const splitTeams = (event.event_name || '').split(/\s+vs\.?\s+/i);
+      const teamA = (info.teamA || splitTeams[0] || 'Home').trim();
+      const teamB = (info.teamB || splitTeams[1] || 'Away').trim();
       const title = event.event_name || `${teamA} vs ${teamB}`;
 
       const kickoffTime = parseSportsDataKickoff(info.startTime);
       const diffMinutes = kickoffTime ? Math.floor((now - kickoffTime) / 60000) : -1;
 
-      const isExplicitLive = (event.status || '').toUpperCase() === 'LIVE';
-      const isTimeLive = kickoffTime && diffMinutes >= 0 && diffMinutes < 130;
-      const isLive = isExplicitLive || isTimeLive;
+      const rawStatus = (event.status || '').toUpperCase();
+      const isExplicitFinished = rawStatus === 'FINISHED' || rawStatus === 'FT' || rawStatus === 'ENDED';
+      const isExplicitLive = rawStatus === 'LIVE';
+      const isTimeLive = !isExplicitFinished && kickoffTime && diffMinutes >= 0 && diffMinutes < 130;
+      const status: 'live' | 'upcoming' | 'finished' = isExplicitFinished
+        ? 'finished'
+        : isExplicitLive || isTimeLive
+          ? 'live'
+          : 'upcoming';
 
-      // Smart stream prioritization:
-      // 1. Filter out known offline domains
-      // 2. Deprioritize ad-wrapper networks (e.g. genoads)
-      // 3. Prioritize high-quality official networks (Sky Sports, Fubo, BeIN, Paramount, TNT, SuperSport)
-      const validStreams = (event.streams || []).filter(s => 
-        s.stream_url && 
-        s.stream_url.startsWith('http') &&
-        !s.stream_url.toLowerCase().includes('v3.cdnlive.tv')
-      );
-      validStreams.sort((a, b) => {
-        const aUrl = (a.stream_url || '').toLowerCase();
-        const bUrl = (b.stream_url || '').toLowerCase();
-        const aName = (a.channel_name || '').toUpperCase();
-        const bName = (b.channel_name || '').toUpperCase();
-
-        const aIsAd = aUrl.includes('genoads');
-        const bIsAd = bUrl.includes('genoads');
-        if (aIsAd && !bIsAd) return 1;
-        if (!aIsAd && bIsAd) return -1;
-
-        const aIsPremium = /SKY|FUBO|BEIN|PARAMOUNT|TNT|SUPERSPORT|DAZN|CANAL|OPTUS|PREMIER/.test(aName);
-        const bIsPremium = /SKY|FUBO|BEIN|PARAMOUNT|TNT|SUPERSPORT|DAZN|CANAL|OPTUS|PREMIER/.test(bName);
-        if (aIsPremium && !bIsPremium) return -1;
-        if (!aIsPremium && bIsPremium) return 1;
-
-        const aHls = aUrl.includes('.m3u8') ? 0 : 1;
-        const bHls = bUrl.includes('.m3u8') ? 0 : 1;
-        return aHls - bHls;
-      });
+      const validStreams = normalizeEventStreams(event.streams);
 
       const tournament = info.eventName || 'Football';
       const homeBadge = info.teamAFlag || '';
@@ -170,26 +291,25 @@ export class SportsDataProvider implements StreamProvider {
       const sources: StreamSource[] = validStreams.map((s, idx) => ({
         source: 'sportsdata',
         id: `sd-${slug}-${idx}`,
-        url: s.stream_url!,
-        label: s.channel_name || `82 Server ${idx + 1} (${(s.stream_url || '').includes('.m3u8') ? 'HLS' : 'DASH'})`,
-        quality: (s.channel_name || '').includes('FHD') ? 'FHD' : ((s.channel_name || '').includes('HD') ? 'HD' : 'SD'),
-        drm: (s.kid && s.key) ? { kid: s.kid, key: s.key } : undefined,
-        headers: {
-          ...(s.user_agent ? { 'User-Agent': s.user_agent } : {}),
-          ...(s.referer ? { 'Referer': s.referer } : {})
-        }
+        url: s.url,
+        label: s.name,
+        quality: s.quality,
+        streamType: s.streamType,
+        isPlaceholder: s.isPlaceholder,
+        drm: s.drm,
+        headers: s.headers,
       }));
 
-      const fallbackChannels = validStreams.map((s, idx) => ({
-        name: s.channel_name || `82 Live Feed ${idx + 1}`,
-        url: s.stream_url!,
+      const fallbackChannels = validStreams.map((s) => ({
+        name: s.name,
+        url: s.url,
       }));
 
       return {
         id: `sportsdata-${slug}`,
         title,
         sport: 'football',
-        status: (isLive ? 'live' : 'upcoming') as 'live' | 'upcoming',
+        status,
         timestamp: kickoffTime || Date.now(),
         tournament,
         country: getCountryForLeague(tournament),
@@ -199,11 +319,19 @@ export class SportsDataProvider implements StreamProvider {
         leagueLogo,
         poster: '',
         venue: '',
-        note: isLive ? '🔴 LIVE' : tournament,
+        note: status === 'live' ? '🔴 LIVE' : status === 'finished' ? 'FT' : tournament,
         sources,
         fallbackChannels,
-        currentMinute: isLive ? (diffMinutes >= 0 && diffMinutes <= 90 ? `${diffMinutes}'` : 'LIVE') : '',
-        currentMinuteNumber: isLive ? (diffMinutes >= 0 ? diffMinutes : 45) : -1,
+        currentMinute:
+          status === 'live'
+            ? diffMinutes >= 0 && diffMinutes <= 90
+              ? `${diffMinutes}'`
+              : 'LIVE'
+            : status === 'finished'
+              ? 'FT'
+              : '',
+        currentMinuteNumber:
+          status === 'live' ? (diffMinutes >= 0 ? diffMinutes : 45) : status === 'finished' ? 90 : -1,
         homeScore: 0,
         awayScore: 0,
       };
@@ -218,94 +346,86 @@ export class SportsDataProvider implements StreamProvider {
     preFetchedMatch?: Match | null
   ): Promise<Channel[]> {
     try {
-      // 1. If preFetchedMatch already has sportsdata streams, return them directly
+      const collected: Channel[] = [];
+      const seenUrls = new Set<string>();
+
+      const pushChannel = (ch: Channel) => {
+        const cleanUrl = sanitizeStreamUrl(ch.url);
+        if (!cleanUrl || seenUrls.has(cleanUrl)) return;
+        seenUrls.add(cleanUrl);
+        collected.push({
+          ...ch,
+          url: cleanUrl,
+          streamType: ch.streamType || detectStreamTypeFromUrl(cleanUrl),
+          isPlaceholder: ch.isPlaceholder ?? isPlaceholderStreamUrl(cleanUrl),
+        });
+      };
+
+      // 1. ALWAYS inspect fresh raw events first so newly added kickoff streams aren't masked by stale preFetchedMatch cache
+      const events = await this.fetchRawEvents();
+      const rawId = matchId.replace(/^sportsdata-/, '');
+      const titleQuery = matchTitle || `${homeTeam} vs ${awayTeam}`;
+
+      let target = events.find((e) => {
+        const title = e.event_name || '';
+        const slug = title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '');
+        return slug === rawId || (rawId.length > 4 && (slug.includes(rawId) || rawId.includes(slug)));
+      });
+
+      if (!target) {
+        target = events.find((e) => {
+          const evTitle =
+            e.event_name ||
+            (e.eventInfo?.teamA && e.eventInfo?.teamB
+              ? `${e.eventInfo.teamA} vs ${e.eventInfo.teamB}`
+              : '');
+          return teamsMatch(titleQuery, evTitle);
+        });
+      }
+
+      if (target && target.streams && target.streams.length > 0) {
+        const freshStreams = normalizeEventStreams(target.streams);
+        for (const s of freshStreams) {
+          pushChannel({
+            name: s.name,
+            url: s.url,
+            provider: this.id,
+            quality: s.quality,
+            streamType: s.streamType,
+            isPlaceholder: s.isPlaceholder,
+            drm: s.drm,
+            headers: s.headers,
+          });
+        }
+      }
+
+      // 2. Merge any additional sources from preFetchedMatch (e.g. if raw events temporarily failed)
       if (preFetchedMatch?.sources && preFetchedMatch.sources.length > 0) {
-        const sdSources = preFetchedMatch.sources.filter(s => s.url && s.url.startsWith('http'));
-        if (sdSources.length > 0) {
-          return sdSources.map((s, idx) => ({
+        for (let idx = 0; idx < preFetchedMatch.sources.length; idx++) {
+          const s = preFetchedMatch.sources[idx];
+          if (!s.url) continue;
+          pushChannel({
             name: s.label || `82 Server ${idx + 1}`,
             url: s.url,
             provider: this.id,
             quality: s.quality || 'HD',
+            streamType: s.streamType,
+            isPlaceholder: s.isPlaceholder,
             drm: s.drm,
             headers: s.headers,
-          }));
+          });
         }
       }
 
-      // 2. Look up in live raw events
-      const events = await this.fetchRawEvents();
-      const rawId = matchId.replace(/^sportsdata-/, '');
-
-      let target = events.find(e => {
-        const title = e.event_name || '';
-        const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-        return slug === rawId || slug.includes(rawId) || rawId.includes(slug);
-      });
-
-      if (!target) {
-        target = events.find(e => teamsMatch(matchTitle, e.event_name));
-      }
-
-      if (target && target.streams) {
-        const valid = target.streams.filter(s => 
-          s.stream_url && 
-          s.stream_url.startsWith('http') &&
-          !s.stream_url.toLowerCase().includes('v3.cdnlive.tv')
-        );
-        // Prioritize .m3u8 HLS streams, then DASH
-        valid.sort((a, b) => {
-          const aHls = (a.stream_url || '').includes('.m3u8') ? 0 : 1;
-          const bHls = (b.stream_url || '').includes('.m3u8') ? 0 : 1;
-          return aHls - bHls;
-        });
-
-        if (valid.length > 0) {
-          return valid.map((s, idx) => ({
-            name: s.channel_name || `82 Server ${idx + 1}`,
-            url: s.stream_url!,
-            provider: this.id,
-            quality: (s.channel_name || '').includes('FHD') ? 'FHD' : ((s.channel_name || '').includes('HD') ? 'HD' : 'SD'),
-            drm: (s.kid && s.key) ? { kid: s.kid, key: s.key } : undefined,
-            headers: {
-              ...(s.user_agent ? { 'User-Agent': s.user_agent } : {}),
-              ...(s.referer ? { 'Referer': s.referer } : {})
-            }
-          }));
-        }
-      }
-
-      // 3. Fallback: Find general live sports broadcast streams from today's active pool
-      const generalStreams: Channel[] = [];
-      for (const ev of events) {
-        for (const s of (ev.streams || [])) {
-          if (s.stream_url && s.stream_url.includes('.m3u8') && !s.stream_url.toLowerCase().includes('v3.cdnlive.tv')) {
-            const name = s.channel_name || '';
-            if (name.includes('SKY') || name.includes('SPORT') || name.includes('STREAM') || name.includes('TNT') || name.includes('FUBO')) {
-              if (!generalStreams.some(g => g.url === s.stream_url)) {
-                generalStreams.push({
-                  name: `82 Backup: ${name || 'Live Sports HD'}`,
-                  url: s.stream_url,
-                  provider: this.id,
-                  quality: 'HD',
-                  headers: {
-                    ...(s.user_agent ? { 'User-Agent': s.user_agent } : {}),
-                    ...(s.referer ? { 'Referer': s.referer } : {})
-                  }
-                });
-              }
-              if (generalStreams.length >= 3) break;
-            }
-          }
-        }
-        if (generalStreams.length >= 3) break;
-      }
-
-      return generalStreams;
+      // If any real (non-placeholder) streams exist, drop placeholder bumpers
+      const nonPlaceholders = collected.filter((c) => !c.isPlaceholder);
+      return nonPlaceholders.length > 0 ? nonPlaceholders : collected;
     } catch (err) {
       logger.error('SportsData streams resolution failed', err, { matchTitle });
       return [];
     }
   }
 }
-

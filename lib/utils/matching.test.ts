@@ -49,6 +49,13 @@ describe('Teams Matching Algorithm', () => {
     expect(teamsMatch('Leeds United Vs Tottenham Hotspur', 'Tottenham Hotspur at Leeds United')).toBe(true);
     expect(teamsMatch('Málaga CF Vs Real Racing Club', 'Racing Santander at Málaga')).toBe(true);
   });
+
+  it('should match diacritics and common club abbreviations', () => {
+    expect(teamsMatch('Fenerbahçe vs Beşiktaş', 'Besiktas at Fenerbahce')).toBe(true);
+    expect(teamsMatch('Wolves vs Spurs', 'Tottenham Hotspur at Wolverhampton Wanderers')).toBe(true);
+    expect(teamsMatch('Man Utd vs PSG', 'Paris Saint-Germain at Manchester United')).toBe(true);
+    expect(teamsMatch('QPR vs West Brom', 'West Bromwich Albion at Queens Park Rangers')).toBe(true);
+  });
 });
 
 describe('Tournament Normalization', () => {

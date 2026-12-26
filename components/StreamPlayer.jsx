@@ -1,19 +1,39 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
-import { Maximize, RefreshCw, AlertCircle, ShieldAlert, Shield, Cpu, Play, Pause, Volume2, Volume1, VolumeX } from 'lucide-react';
+import { useState, useEffect, useRef, useMemo } from 'react';
+import {
+  Maximize,
+  RefreshCw,
+  AlertCircle,
+  ShieldAlert,
+  Shield,
+  Cpu,
+  Play,
+  Pause,
+  Volume2,
+  Volume1,
+  VolumeX,
+} from 'lucide-react';
 import EightyTwoBadge from './EightyTwoBadge';
+import {
+  loadHlsJs,
+  loadShakaPlayer,
+  loadMpegtsJs,
+  resolveChannelStreamType,
+  sanitizeDrmKeys,
+} from '@/lib/utils/playerScripts';
 
 export default function StreamPlayer({ streamUrl, channels, matchTitle, matchStatus }) {
   const isUpcoming = matchStatus === 'upcoming';
+  const [bypassUpcoming, setBypassUpcoming] = useState(false);
+  const showUpcomingGate = isUpcoming && !bypassUpcoming;
+
   const [activeChannel, setActiveChannel] = useState(0);
+  const [forcedProxyMap, setForcedProxyMap] = useState({});
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [streamStatus, setStreamStatus] = useState('loading');
-  const [loadTimeout, setLoadTimeout] = useState(null);
-  
-  // Custom video state hooks
-  const [hlsLoaded, setHlsLoaded] = useState(false);
-  const [shakaLoaded, setShakaLoaded] = useState(false);
+
   const [isPlaying, setIsPlaying] = useState(true);
   const [volume, setVolume] = useState(0.8);
   const [isMuted, setIsMuted] = useState(false);
@@ -25,538 +45,618 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
   const playerRef = useRef(null);
   const hlsInstanceRef = useRef(null);
   const shakaInstanceRef = useRef(null);
-  const tryNextSourceRef = useRef(null);
-
+  const mpegtsInstanceRef = useRef(null);
+  const destroyChainRef = useRef(Promise.resolve());
   const attemptsRef = useRef(0);
+  const iframeTimeoutRef = useRef(null);
 
-  const validChannels = (channels || []).filter(ch => 
-    ch && 
-    ch.url && 
-    !ch.url.toLowerCase().includes('watchfooty') && 
-    !ch.name?.toLowerCase().includes('watchfooty') &&
-    !ch.url.toLowerCase().includes('v3.cdnlive.tv')
+  const allChannels = useMemo(() => {
+    const valid = (channels || []).filter(
+      (ch) =>
+        ch &&
+        ch.url &&
+        !ch.url.toLowerCase().includes('watchfooty') &&
+        !ch.name?.toLowerCase().includes('watchfooty') &&
+        !ch.url.toLowerCase().includes('v3.cdnlive.tv')
+    );
+
+    if (valid.length > 0) return valid;
+
+    if (
+      streamUrl &&
+      !streamUrl.toLowerCase().includes('watchfooty') &&
+      !streamUrl.toLowerCase().includes('v3.cdnlive.tv')
+    ) {
+      return [{ name: '82 Server 1', url: streamUrl, proxiedUrl: streamUrl }];
+    }
+
+    return [];
+  }, [channels, streamUrl]);
+
+  // Reset state if channel list identity changes (e.g. navigating between matches)
+  const channelsSignature = useMemo(
+    () => allChannels.map((c) => c.url).join('|'),
+    [allChannels]
   );
 
-  const allChannels = validChannels.length > 0 
-    ? validChannels 
-    : (streamUrl && !streamUrl.toLowerCase().includes('watchfooty') && !streamUrl.toLowerCase().includes('v3.cdnlive.tv')
-        ? [{ name: '82 Server 1', url: streamUrl, proxiedUrl: streamUrl }] 
-        : []);
+  useEffect(() => {
+    setActiveChannel(0);
+    setForcedProxyMap({});
+    attemptsRef.current = 0;
+  }, [channelsSignature]);
 
-  const currentChannel = allChannels[activeChannel] || null;
-  const currentUrl = currentChannel?.url || currentChannel?.proxiedUrl || (streamUrl && !streamUrl.toLowerCase().includes('watchfooty') ? streamUrl : '');
+  const safeChannelIdx = activeChannel < allChannels.length ? activeChannel : 0;
+  const currentChannel = allChannels[safeChannelIdx] || null;
+  const rawChannelUrl =
+    currentChannel?.url ||
+    currentChannel?.proxiedUrl ||
+    (streamUrl && !streamUrl.toLowerCase().includes('watchfooty') ? streamUrl : '');
 
-  // Enhanced stream source type detection (handles direct extensions and HMAC redirect URLs)
-  const isDirectHlsUrl = (url) => {
-    if (!url) return false;
-    const lower = url.toLowerCase();
-    if (lower.includes('.m3u8') || lower.includes('/hls/')) return true;
-    if (lower.includes('/api/stream-redirect') && lower.includes('u=')) {
-      try {
-        const u = new URL(url, 'http://localhost').searchParams.get('u');
-        if (u) {
-          const decoded = atob(u.replace(/-/g, '+').replace(/_/g, '/'));
-          return decoded.includes('.m3u8') || decoded.includes('/hls/');
-        }
-      } catch (e) {}
+  const streamType = resolveChannelStreamType(currentChannel, rawChannelUrl);
+  const isDash = streamType === 'dash';
+  const isHls = streamType === 'hls';
+  const isFlv = streamType === 'flv';
+  const isMp4 = streamType === 'mp4';
+  const isDirectVideo = isHls || isDash || isFlv || isMp4;
+
+  const canUseProxy = Boolean(
+    isDash ? currentChannel?.dashProxyBase : currentChannel?.proxyUrl
+  );
+  const useProxy = Boolean(
+    canUseProxy && (forcedProxyMap[safeChannelIdx] || currentChannel?.preferProxy)
+  );
+
+  const effectiveUrl = useMemo(() => {
+    if (!rawChannelUrl) return '';
+    if (!isDash && useProxy && currentChannel?.proxyUrl) {
+      return currentChannel.proxyUrl;
     }
-    return false;
-  };
+    return rawChannelUrl;
+  }, [rawChannelUrl, isDash, useProxy, currentChannel?.proxyUrl]);
 
-  const isDirectDashUrl = (url) => {
-    if (!url) return false;
-    const lower = url.toLowerCase();
-    if (lower.includes('.mpd')) return true;
-    if (lower.includes('/api/stream-redirect') && lower.includes('u=')) {
-      try {
-        const u = new URL(url, 'http://localhost').searchParams.get('u');
-        if (u) {
-          const decoded = atob(u.replace(/-/g, '+').replace(/_/g, '/'));
-          return decoded.includes('.mpd');
-        }
-      } catch (e) {}
-    }
-    return false;
-  };
-
-  const isHls = isDirectHlsUrl(currentUrl);
-  const isDash = isDirectDashUrl(currentUrl);
-  const isDirectVideo = isHls || isDash || Boolean(currentUrl && currentUrl.includes('.mp4'));
-  const isDirectHls = isDirectVideo; // Used for UI conditionals
-
-  const tryNextSource = () => {
+  const autoAdvanceSource = () => {
     attemptsRef.current += 1;
-    if (attemptsRef.current >= (allChannels.length || 1)) {
+    if (attemptsRef.current >= Math.max(allChannels.length, 1)) {
       console.warn('[82 Player] All available stream servers exhausted.');
       setIsLoading(false);
       setStreamStatus('error');
       return;
     }
-    setActiveChannel(prev => (prev + 1) % (allChannels.length || 1));
+    setActiveChannel((prev) => (prev + 1) % Math.max(allChannels.length, 1));
   };
-  tryNextSourceRef.current = tryNextSource;
+
+  const manualNextSource = () => {
+    if (allChannels.length === 0) return;
+    attemptsRef.current = 0;
+    setStreamStatus('loading');
+    setIsLoading(true);
+    if (allChannels.length > 1) {
+      setActiveChannel((prev) => (prev + 1) % allChannels.length);
+    } else {
+      setReloadNonce((n) => n + 1);
+    }
+  };
 
   const handleLoad = () => {
     setIsLoading(false);
     setStreamStatus('active');
-    if (loadTimeout) clearTimeout(loadTimeout);
+    if (iframeTimeoutRef.current) clearTimeout(iframeTimeoutRef.current);
   };
 
   const handleError = () => {
     setIsLoading(false);
     if (allChannels.length > 1) {
-      tryNextSource();
+      autoAdvanceSource();
     } else {
       setStreamStatus('error');
     }
-    if (loadTimeout) clearTimeout(loadTimeout);
+    if (iframeTimeoutRef.current) clearTimeout(iframeTimeoutRef.current);
   };
 
-  // Dynamically load hls.js from CDN if an HLS stream is selected
+  // Unified async-safe video engine lifecycle (DASH / HLS / FLV / MP4)
   useEffect(() => {
-    if (!isHls) return;
-    if (typeof window !== 'undefined' && window.Hls) {
-      setHlsLoaded(true);
-      return;
-    }
-    let isCancelled = false;
-    const loadHls = async () => {
-      try {
-        const existingScript = document.querySelector('script[src*="hls.min.js"]');
-        if (!existingScript) {
-          const script = document.createElement('script');
-          script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
-          script.async = true;
-          script.onload = () => {
-            if (!isCancelled && window.Hls) setHlsLoaded(true);
-          };
-          script.onerror = () => {
-            if (!isCancelled && allChannels.length > 1) {
-              tryNextSourceRef.current?.();
-            } else {
-              setStreamStatus('error');
-            }
-          };
-          document.head.appendChild(script);
-        }
-
-        // Fast fallback for headless / constrained environments: fetch and execute if not ready in 1.2s
-        setTimeout(async () => {
-          if (!isCancelled && !window.Hls) {
-            try {
-              const res = await fetch('https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js');
-              if (res.ok) {
-                const code = await res.text();
-                const fn = new Function(code);
-                fn.call(window);
-                if (window.Hls && !isCancelled) setHlsLoaded(true);
-              }
-            } catch (e) {}
-          } else if (window.Hls && !isCancelled) {
-            setHlsLoaded(true);
-          }
-        }, 1200);
-      } catch (err) {
-        console.warn('HLS script load error:', err);
-      }
-    };
-    loadHls();
-    return () => { isCancelled = true; };
-  }, [isHls]);
-
-  // Dynamically load shaka-player from CDN if a DASH stream is selected
-  useEffect(() => {
-    if (!isDash) return;
-    if (typeof window !== 'undefined' && window.shaka) {
-      setShakaLoaded(true);
-      return;
-    }
-    let isCancelled = false;
-    const loadShaka = async () => {
-      try {
-        const existingScript = document.querySelector('script[src*="shaka-player"]');
-        if (!existingScript) {
-          const script = document.createElement('script');
-          script.src = 'https://cdn.jsdelivr.net/npm/shaka-player@4.7.11/dist/shaka-player.compiled.min.js';
-          script.async = true;
-          script.onload = () => {
-            try { window.shaka?.polyfill?.installAll(); } catch (e) {}
-            if (!isCancelled && window.shaka) setShakaLoaded(true);
-          };
-          script.onerror = () => {
-            if (!isCancelled && allChannels.length > 1) {
-              tryNextSourceRef.current?.();
-            } else {
-              setStreamStatus('error');
-            }
-          };
-          document.head.appendChild(script);
-        }
-
-        // Fast fallback for headless / constrained environments
-        setTimeout(async () => {
-          if (!isCancelled && !window.shaka) {
-            try {
-              const res = await fetch('https://cdn.jsdelivr.net/npm/shaka-player@4.7.11/dist/shaka-player.compiled.min.js');
-              if (res.ok) {
-                const code = await res.text();
-                const fn = new Function(code);
-                fn.call(window);
-                try { window.shaka?.polyfill?.installAll(); } catch (e) {}
-                if (window.shaka && !isCancelled) setShakaLoaded(true);
-              }
-            } catch (e) {}
-          } else if (window.shaka && !isCancelled) {
-            setShakaLoaded(true);
-          }
-        }, 1500);
-      } catch (err) {
-        console.warn('Shaka script load error:', err);
-      }
-    };
-    loadShaka();
-    return () => { isCancelled = true; };
-  }, [isDash]);
-
-  // Video element binding effect (HLS, DASH, MP4)
-  useEffect(() => {
-    if (!isDirectVideo || !videoRef.current) return;
+    if (showUpcomingGate || !isDirectVideo || !effectiveUrl || !videoRef.current) return;
 
     const video = videoRef.current;
-    
-    if (hlsInstanceRef.current) {
-      hlsInstanceRef.current.destroy();
-      hlsInstanceRef.current = null;
-    }
-    if (shakaInstanceRef.current) {
-      shakaInstanceRef.current.destroy();
-      shakaInstanceRef.current = null;
-    }
+    let cancelled = false;
+    let handledFailure = false;
+    let hasStartedPlayback = false;
+    let startupTimer = null;
+    let stallTimer = null;
+    let cleanupListeners = () => {};
+
+    const clearTimers = () => {
+      if (startupTimer) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
+      }
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+
+    const markActive = () => {
+      if (cancelled) return;
+      hasStartedPlayback = true;
+      attemptsRef.current = 0;
+      clearTimers();
+      setIsLoading(false);
+      setStreamStatus('active');
+    };
+
+    // Sync persisted volume/mute preferences onto fresh <video> element
+    try {
+      video.volume = volume;
+      video.muted = isMuted;
+    } catch {}
+
+    const attemptAutoPlay = () => {
+      if (cancelled) return;
+      const playPromise = video.play();
+      if (playPromise !== undefined) {
+        playPromise.catch((err) => {
+          if (cancelled) return;
+          if (err?.name === 'AbortError') return;
+          video.muted = true;
+          setIsMuted(true);
+          video.play().catch(() => {});
+        });
+      }
+    };
+
+    const failOver = (reason) => {
+      if (cancelled || handledFailure) return;
+      handledFailure = true;
+      clearTimers();
+
+      // Before switching servers, retry THIS same server through the signed CORS/Header proxy if not tried yet
+      if (!useProxy && canUseProxy) {
+        console.warn(`[82 Player] Direct playback failed (${reason}), retrying via 82 Stream Proxy...`);
+        setForcedProxyMap((prev) => ({ ...prev, [safeChannelIdx]: true }));
+        return;
+      }
+
+      console.warn(`[82 Player] Stream failed (${reason}), advancing to next server...`);
+      if (allChannels.length > 1) {
+        autoAdvanceSource();
+      } else {
+        setIsLoading(false);
+        setStreamStatus('error');
+      }
+    };
+
+    const teardownActivePlayers = async () => {
+      cleanupListeners();
+      cleanupListeners = () => {};
+
+      if (hlsInstanceRef.current) {
+        try {
+          hlsInstanceRef.current.destroy();
+        } catch {}
+        hlsInstanceRef.current = null;
+      }
+
+      if (mpegtsInstanceRef.current) {
+        try {
+          mpegtsInstanceRef.current.pause();
+          mpegtsInstanceRef.current.unload();
+          mpegtsInstanceRef.current.detachMediaElement();
+          mpegtsInstanceRef.current.destroy();
+        } catch {}
+        mpegtsInstanceRef.current = null;
+      }
+
+      if (shakaInstanceRef.current) {
+        const prevShaka = shakaInstanceRef.current;
+        shakaInstanceRef.current = null;
+        try {
+          await prevShaka.destroy();
+        } catch {}
+      }
+
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {}
+    };
 
     setIsLoading(true);
     setStreamStatus('loading');
     setIsPlaying(true);
 
-    let stallTimer = null;
+    // Watchdog: if stream hasn't started playing within 12s, try proxy or switch server
+    startupTimer = setTimeout(() => {
+      if (!hasStartedPlayback) {
+        failOver('startup timeout (12s)');
+      }
+    }, 12000);
 
-    if (isDash && shakaLoaded && window.shaka) {
-      const player = new window.shaka.Player(video);
-      shakaInstanceRef.current = player;
+    const initPlayer = async () => {
+      // Wait for any previous async destroy (especially Shaka EME MediaKeys detachment) to complete first
+      await destroyChainRef.current;
+      if (cancelled) return;
 
-      const drm = currentChannel?.drm;
-      player.configure({
-        drm: (drm?.kid && drm?.key) ? {
-          clearKeys: {
-            [drm.kid]: drm.key
-          }
-        } : undefined,
-        streaming: {
-          bufferingGoal: 25,
-          rebufferingGoal: 2,
-          bufferBehind: 20,
-          ignoreTextStreamFailures: true,
-          gapDetectionThreshold: 0.5,
-          gapJumpTimerTime: 0.25,
-          stallEnabled: true,
-          stallThreshold: 2.5,
-          stallSkip: 0.5,
-          retryParameters: {
-            maxAttempts: 5,
-            baseDelay: 1000,
-            backoffFactor: 1.5,
-            timeout: 10000,
-          },
-        },
-        manifest: {
-          retryParameters: {
-            maxAttempts: 5,
-            baseDelay: 1000,
-            timeout: 10000,
-          },
-          dash: {
-            autoCorrectDrift: true
-          }
+      await teardownActivePlayers();
+      if (cancelled) return;
+
+      if (isDash) {
+        try {
+          await loadShakaPlayer();
+        } catch (err) {
+          failOver(`shaka script load: ${err?.message || err}`);
+          return;
         }
-      });
+        if (cancelled) return;
 
-      player.addEventListener('error', (event) => {
-        const error = event.detail || event;
-        // In Shaka Player: Severity 1 = RECOVERABLE, Severity 2 = CRITICAL
-        if (error && error.severity === 1) {
-          console.info('[82 Player DASH] Recoverable error, Shaka will recover automatically:', error.code || error);
+        if (!window.shaka?.Player?.isBrowserSupported?.()) {
+          failOver('DASH unsupported by browser');
           return;
         }
 
-        console.warn('[82 Player DASH Critical Error]', error);
-        if (allChannels.length > 1) {
-          tryNextSourceRef.current?.();
-        } else {
-          setStreamStatus('error');
+        const player = new window.shaka.Player();
+        shakaInstanceRef.current = player;
+
+        try {
+          await player.attach(video);
+        } catch (err) {
+          failOver(`shaka attach: ${err?.message || err}`);
+          return;
         }
-      });
-
-      player.load(currentUrl).then(() => {
-        setIsLoading(false);
-        setStreamStatus('active');
-        attemptsRef.current = 0;
-        const playPromise = video.play();
-        if (playPromise !== undefined) {
-          playPromise.catch(() => {
-            video.muted = true;
-            setIsMuted(true);
-            video.play().catch(() => {});
-          });
+        if (cancelled) {
+          player.destroy().catch(() => {});
+          return;
         }
-      }).catch((err) => {
-        console.warn('[82 Player DASH Load Error]', err);
-        if (allChannels.length > 1) {
-          tryNextSourceRef.current?.();
-        } else {
-          setStreamStatus('error');
-        }
-      });
 
-      return () => {
-        if (shakaInstanceRef.current) {
-          shakaInstanceRef.current.destroy();
-          shakaInstanceRef.current = null;
-        }
-      };
-    } else if (isHls) {
-      // Safari / iOS Native HLS support
-      if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = currentUrl;
-        const onLoadedMetadata = () => {
-          setIsLoading(false);
-          setStreamStatus('active');
-          attemptsRef.current = 0;
-          const playPromise = video.play();
-          if (playPromise !== undefined) {
-            playPromise.catch(() => {
-              video.muted = true;
-              setIsMuted(true);
-              video.play().catch(() => {});
-            });
-          }
-        };
-        const onNativeError = () => {
-          if (allChannels.length > 1) {
-            tryNextSourceRef.current?.();
-          } else {
-            setStreamStatus('error');
-          }
-        };
-        const onWaiting = () => {
-          if (stallTimer) clearTimeout(stallTimer);
-          stallTimer = setTimeout(() => {
-            if (allChannels.length > 1) {
-              console.warn('[82 Player Native] 15s buffer stall detected. Switching server.');
-              tryNextSourceRef.current?.();
-            } else {
-              setStreamStatus('error');
-            }
-          }, 15000);
-        };
-        const onPlaying = () => {
-          setIsLoading(false);
-          setStreamStatus('active');
-          attemptsRef.current = 0;
-          if (stallTimer) {
-            clearTimeout(stallTimer);
-            stallTimer = null;
-          }
-        };
-        
-        video.addEventListener('loadedmetadata', onLoadedMetadata);
-        video.addEventListener('error', onNativeError);
-        video.addEventListener('waiting', onWaiting);
-        video.addEventListener('playing', onPlaying);
-        
-        return () => {
-          if (stallTimer) clearTimeout(stallTimer);
-          video.removeEventListener('loadedmetadata', onLoadedMetadata);
-          video.removeEventListener('error', onNativeError);
-          video.removeEventListener('waiting', onWaiting);
-          video.removeEventListener('playing', onPlaying);
-        };
-      } else if (hlsLoaded && window.Hls) {
-        // Modern Chrome/Firefox Hls.js setup with Ultra-Low-Latency & generous buffering cushion
-        const hls = new window.Hls({
-          enableWorker: true,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 6,
-          maxBufferLength: 30,
-          maxMaxBufferLength: 60,
-          maxBufferSize: 60 * 1024 * 1024,
-          manifestLoadingTimeOut: 15000,
-          manifestLoadingMaxRetry: 4,
-          manifestLoadingRetryDelay: 1000,
-          levelLoadingTimeOut: 15000,
-          levelLoadingMaxRetry: 4,
-          levelLoadingRetryDelay: 1000,
-          fragLoadingTimeOut: 15000,
-          fragLoadingMaxRetry: 4,
-          fragLoadingRetryDelay: 1000,
-        });
-        hlsInstanceRef.current = hls;
-
-        const onPlaying = () => {
-          setIsLoading(false);
-          setStreamStatus('active');
-          attemptsRef.current = 0;
-          if (stallTimer) {
-            clearTimeout(stallTimer);
-            stallTimer = null;
-          }
-        };
-        video.addEventListener('playing', onPlaying);
-
-        hls.on(window.Hls.Events.BUFFER_STALLED, () => {
-          setIsLoading(true);
-          if (stallTimer) clearTimeout(stallTimer);
-          stallTimer = setTimeout(() => {
-            if (allChannels.length > 1) {
-              console.warn('[82 Player HLS] 25s buffer stall detected. Auto-switching server.');
-              tryNextSourceRef.current?.();
-            }
-          }, 25000);
-        });
-
-        hls.on(window.Hls.Events.FRAG_BUFFERED, () => {
-          if (stallTimer) {
-            clearTimeout(stallTimer);
-            stallTimer = null;
-          }
-          setIsLoading(false);
-        });
-
-        hls.loadSource(currentUrl);
-        hls.attachMedia(video);
-
-        hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-          setIsLoading(false);
-          setStreamStatus('active');
-          attemptsRef.current = 0;
-          const playPromise = video.play();
-          if (playPromise !== undefined) {
-            playPromise.catch((err) => {
-              console.log('[82 Player] Autoplay with sound restricted, continuing muted:', err?.name);
-              video.muted = true;
-              setIsMuted(true);
-              video.play().catch(() => {});
-            });
-          }
-        });
-
-        let fatalNetworkRetries = 0;
-
-        hls.on(window.Hls.Events.ERROR, (event, data) => {
-          if (data.fatal) {
-            switch (data.type) {
-              case window.Hls.ErrorTypes.NETWORK_ERROR:
-                fatalNetworkRetries++;
-                if (fatalNetworkRetries <= 2) {
-                  console.warn(`[82 Player HLS] Fatal network error (attempt ${fatalNetworkRetries}/2), recovering...`);
-                  hls.startLoad();
-                } else {
-                  console.warn('[82 Player HLS] Fatal network error persists, switching server...');
-                  if (allChannels.length > 1) {
-                    tryNextSourceRef.current?.();
-                  } else {
-                    setStreamStatus('error');
-                    hls.destroy();
+        // Route DASH manifest + segment requests through origin-scoped signed proxy when proxy mode is active
+        if (useProxy && currentChannel?.dashProxyBase) {
+          let manifestOrigin = '';
+          try {
+            manifestOrigin = new URL(effectiveUrl).origin;
+          } catch {}
+          if (manifestOrigin) {
+            const proxyBase = currentChannel.dashProxyBase;
+            player.getNetworkingEngine()?.registerRequestFilter((_type, request) => {
+              request.uris = request.uris.map((uri) => {
+                try {
+                  if (new URL(uri).origin === manifestOrigin) {
+                    return `${proxyBase}&target=${encodeURIComponent(uri)}`;
                   }
-                }
-                break;
-              case window.Hls.ErrorTypes.MEDIA_ERROR:
-                console.warn('[82 Player HLS] Media error, recovering...');
-                hls.recoverMediaError();
-                break;
-              default:
-                console.warn('[82 Player HLS] Unrecoverable error:', data);
-                if (allChannels.length > 1) {
-                  tryNextSourceRef.current?.();
-                } else {
-                  setStreamStatus('error');
-                  hls.destroy();
-                }
-                break;
-            }
+                } catch {}
+                return uri;
+              });
+            });
           }
+        }
+
+        const cleanDrm = sanitizeDrmKeys(currentChannel?.drm);
+        player.configure({
+          drm: cleanDrm
+            ? {
+                clearKeys: {
+                  [cleanDrm.kid]: cleanDrm.key,
+                },
+              }
+            : undefined,
+          streaming: {
+            bufferingGoal: 20,
+            rebufferingGoal: 2,
+            bufferBehind: 20,
+            ignoreTextStreamFailures: true,
+            gapDetectionThreshold: 0.5,
+            gapJumpTimerTime: 0.25,
+            stallEnabled: true,
+            stallThreshold: 2.5,
+            stallSkip: 0.5,
+            retryParameters: {
+              maxAttempts: 3,
+              baseDelay: 800,
+              backoffFactor: 1.5,
+              timeout: 9000,
+            },
+          },
+          manifest: {
+            retryParameters: {
+              maxAttempts: 2,
+              baseDelay: 800,
+              timeout: 9000,
+            },
+            dash: {
+              autoCorrectDrift: true,
+              ignoreMinBufferTime: true,
+            },
+          },
         });
 
-        return () => {
-          if (stallTimer) clearTimeout(stallTimer);
-          video.removeEventListener('playing', onPlaying);
-          if (hlsInstanceRef.current) {
-            hlsInstanceRef.current.destroy();
-            hlsInstanceRef.current = null;
+        const onShakaError = (event) => {
+          const error = event.detail || event;
+          if (error && error.severity === 1) {
+            console.info('[82 Player DASH] Recoverable error:', error.code || error);
+            return;
           }
+          failOver(`shaka critical error ${error?.code || 'unknown'}`);
         };
+        player.addEventListener('error', onShakaError);
+
+        const onPlaying = () => markActive();
+        video.addEventListener('playing', onPlaying);
+        cleanupListeners = () => {
+          video.removeEventListener('playing', onPlaying);
+        };
+
+        try {
+          await player.load(effectiveUrl);
+          if (cancelled) return;
+          setStreamStatus('active');
+          attemptAutoPlay();
+        } catch (err) {
+          if (cancelled || err?.code === 7000) return; // 7000 = LOAD_INTERRUPTED
+          failOver(`shaka load error ${err?.code || err?.message || err}`);
+        }
+        return;
       }
-    } else if (currentUrl.includes('.mp4')) {
-      video.src = currentUrl;
-      video.play().catch(() => {});
-      setIsLoading(false);
-      setStreamStatus('active');
-      attemptsRef.current = 0;
-    }
-  }, [currentUrl, isDirectVideo, isHls, isDash, hlsLoaded, shakaLoaded]);
+
+      if (isHls) {
+        let hlsLibReady = false;
+        try {
+          await loadHlsJs();
+          hlsLibReady = Boolean(window.Hls?.isSupported?.());
+        } catch {
+          hlsLibReady = false;
+        }
+        if (cancelled) return;
+
+        if (hlsLibReady && window.Hls) {
+          const hls = new window.Hls({
+            enableWorker: true,
+            lowLatencyMode: false,
+            liveSyncDurationCount: 3,
+            liveMaxLatencyDurationCount: 6,
+            maxBufferLength: 30,
+            maxMaxBufferLength: 60,
+            maxBufferSize: 60 * 1024 * 1024,
+            manifestLoadingTimeOut: 9000,
+            manifestLoadingMaxRetry: 1,
+            manifestLoadingRetryDelay: 700,
+            levelLoadingTimeOut: 10000,
+            levelLoadingMaxRetry: 2,
+            levelLoadingRetryDelay: 800,
+            fragLoadingTimeOut: 12000,
+            fragLoadingMaxRetry: 4,
+            fragLoadingRetryDelay: 1000,
+          });
+          hlsInstanceRef.current = hls;
+
+          const onPlaying = () => markActive();
+          video.addEventListener('playing', onPlaying);
+          cleanupListeners = () => {
+            video.removeEventListener('playing', onPlaying);
+          };
+
+          hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+            if (cancelled) return;
+            setStreamStatus('active');
+            attemptAutoPlay();
+          });
+
+          hls.on(window.Hls.Events.FRAG_BUFFERED, () => {
+            if (cancelled) return;
+            if (stallTimer) {
+              clearTimeout(stallTimer);
+              stallTimer = null;
+            }
+            setIsLoading(false);
+          });
+
+          hls.on(window.Hls.Events.BUFFER_STALLED, () => {
+            if (cancelled) return;
+            setIsLoading(true);
+            if (stallTimer) clearTimeout(stallTimer);
+            stallTimer = setTimeout(() => {
+              failOver('HLS 20s buffer stall');
+            }, 20000);
+          });
+
+          let midPlaybackNetworkRetries = 0;
+          let mediaErrorRetries = 0;
+
+          hls.on(window.Hls.Events.ERROR, (_event, data) => {
+            if (cancelled || !data.fatal) return;
+
+            if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+              // Fail fast before playback starts (CORS code 0, HTTP 403/404/503, dead host)
+              if (!hasStartedPlayback) {
+                failOver(`HLS startup network error (${data.details || data.response?.code || 'network'})`);
+                return;
+              }
+              midPlaybackNetworkRetries += 1;
+              if (midPlaybackNetworkRetries <= 2) {
+                console.warn(`[82 Player HLS] Mid-stream network drop (${midPlaybackNetworkRetries}/2), recovering...`);
+                hls.startLoad();
+              } else {
+                failOver(`HLS persistent network error (${data.details})`);
+              }
+              return;
+            }
+
+            if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+              mediaErrorRetries += 1;
+              if (mediaErrorRetries <= 2) {
+                console.warn(`[82 Player HLS] Media error (${mediaErrorRetries}/2), recovering...`);
+                hls.recoverMediaError();
+              } else {
+                failOver(`HLS persistent media error (${data.details})`);
+              }
+              return;
+            }
+
+            failOver(`HLS fatal error (${data.details || data.type})`);
+          });
+
+          hls.loadSource(effectiveUrl);
+          hls.attachMedia(video);
+          return;
+        }
+
+        // Native HLS fallback (iOS Safari)
+        if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          const onLoadedMetadata = () => {
+            markActive();
+            attemptAutoPlay();
+          };
+          const onPlaying = () => markActive();
+          const onNativeError = () => failOver('native HLS error');
+          const onWaiting = () => {
+            if (stallTimer) clearTimeout(stallTimer);
+            stallTimer = setTimeout(() => failOver('native HLS 15s stall'), 15000);
+          };
+
+          video.addEventListener('loadedmetadata', onLoadedMetadata);
+          video.addEventListener('playing', onPlaying);
+          video.addEventListener('error', onNativeError);
+          video.addEventListener('waiting', onWaiting);
+          cleanupListeners = () => {
+            video.removeEventListener('loadedmetadata', onLoadedMetadata);
+            video.removeEventListener('playing', onPlaying);
+            video.removeEventListener('error', onNativeError);
+            video.removeEventListener('waiting', onWaiting);
+          };
+
+          video.src = effectiveUrl;
+          video.load();
+          return;
+        }
+
+        failOver('HLS unsupported');
+        return;
+      }
+
+      if (isFlv) {
+        try {
+          await loadMpegtsJs();
+        } catch (err) {
+          failOver(`mpegts script load: ${err?.message || err}`);
+          return;
+        }
+        if (cancelled) return;
+
+        if (!window.mpegts?.isSupported?.()) {
+          failOver('FLV/TS unsupported by browser');
+          return;
+        }
+
+        const isRawTs = rawChannelUrl.toLowerCase().includes('.ts');
+        const flvPlayer = window.mpegts.createPlayer(
+          {
+            type: isRawTs ? 'mpegts' : 'flv',
+            isLive: true,
+            url: effectiveUrl,
+          },
+          {
+            enableWorker: true,
+            enableStashBuffer: false,
+            stashInitialSize: 128,
+            liveBufferLatencyChasing: true,
+            liveBufferLatencyMaxLatency: 4.0,
+            liveBufferLatencyMinRemain: 0.8,
+          }
+        );
+        mpegtsInstanceRef.current = flvPlayer;
+
+        const onPlaying = () => markActive();
+        const onCanPlay = () => {
+          markActive();
+          attemptAutoPlay();
+        };
+        video.addEventListener('playing', onPlaying);
+        video.addEventListener('canplay', onCanPlay);
+        cleanupListeners = () => {
+          video.removeEventListener('playing', onPlaying);
+          video.removeEventListener('canplay', onCanPlay);
+        };
+
+        flvPlayer.on(window.mpegts.Events.ERROR, (errorType, errorDetail) => {
+          failOver(`mpegts error (${errorType}: ${errorDetail})`);
+        });
+
+        flvPlayer.attachMediaElement(video);
+        flvPlayer.load();
+        attemptAutoPlay();
+        return;
+      }
+
+      if (isMp4) {
+        const onCanPlay = () => {
+          markActive();
+          attemptAutoPlay();
+        };
+        const onPlaying = () => markActive();
+        const onMp4Error = () => failOver('MP4 playback error');
+
+        video.addEventListener('canplay', onCanPlay);
+        video.addEventListener('playing', onPlaying);
+        video.addEventListener('error', onMp4Error);
+        cleanupListeners = () => {
+          video.removeEventListener('canplay', onCanPlay);
+          video.removeEventListener('playing', onPlaying);
+          video.removeEventListener('error', onMp4Error);
+        };
+
+        video.src = effectiveUrl;
+        video.load();
+      }
+    };
+
+    initPlayer();
+
+    return () => {
+      cancelled = true;
+      clearTimers();
+      destroyChainRef.current = destroyChainRef.current
+        .catch(() => {})
+        .then(() => teardownActivePlayers());
+    };
+  }, [
+    showUpcomingGate,
+    effectiveUrl,
+    rawChannelUrl,
+    isDirectVideo,
+    isHls,
+    isDash,
+    isFlv,
+    isMp4,
+    useProxy,
+    canUseProxy,
+    safeChannelIdx,
+    currentChannel?.dashProxyBase,
+    currentChannel?.drm?.kid,
+    currentChannel?.drm?.key,
+    allChannels.length,
+    reloadNonce,
+  ]);
 
   // General connection timeout for iframes
   useEffect(() => {
-    if (isDirectVideo) return;
+    if (showUpcomingGate || isDirectVideo || !effectiveUrl) return;
     setIsLoading(true);
     setStreamStatus('loading');
     const timeout = setTimeout(() => {
       setIsLoading(false);
-      setStreamStatus('active'); // Assume active if frame didn't throw error
+      setStreamStatus('active');
     }, 8000);
-    setLoadTimeout(timeout);
+    iframeTimeoutRef.current = timeout;
     return () => clearTimeout(timeout);
-  }, [currentUrl, isDirectVideo]);
+  }, [showUpcomingGate, effectiveUrl, isDirectVideo, reloadNonce]);
 
   const reloadStream = () => {
     attemptsRef.current = 0;
     setIsLoading(true);
     setStreamStatus('loading');
     if (isDirectVideo) {
-      if (videoRef.current) {
-        const video = videoRef.current;
-        if (hlsInstanceRef.current) {
-          hlsInstanceRef.current.loadSource(currentUrl);
-          hlsInstanceRef.current.startLoad();
-          setIsLoading(false);
-          setStreamStatus('active');
-        } else if (shakaInstanceRef.current) {
-          shakaInstanceRef.current.load(currentUrl).then(() => {
-            setIsLoading(false);
-            setStreamStatus('active');
-            const playPromise = video.play();
-            if (playPromise !== undefined) {
-              playPromise.catch(() => {
-                video.muted = true;
-                setIsMuted(true);
-                video.play().catch(() => {});
-              });
-            }
-          }).catch((err) => {
-            console.warn('[82 Player DASH Reload Error]', err);
-            setIsLoading(false);
-            setStreamStatus('error');
-          });
-        } else {
-          video.src = '';
-          video.src = currentUrl;
-          video.load();
-          setIsLoading(false);
-          setStreamStatus('active');
-        }
-      }
-    } else {
-      if (iframeRef.current) {
-        iframeRef.current.src = currentUrl;
-      }
+      setReloadNonce((n) => n + 1);
+    } else if (iframeRef.current) {
+      iframeRef.current.src = effectiveUrl;
     }
   };
 
@@ -606,48 +706,68 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
     }
   };
 
+  const engineLabel = isDash
+    ? '82 DASH Ultra Player'
+    : isFlv
+      ? '82 Low-Latency FLV Player'
+      : '82 Ultra-Low Latency Player';
+
   return (
     <div className="w-full space-y-4">
       {/* Player window container */}
-      <div 
-        ref={playerRef} 
+      <div
+        ref={playerRef}
         className={`relative overflow-hidden bg-black shadow-2xl transition-all duration-500 ease-out group ${
-          isTheaterMode 
-            ? 'w-screen relative left-1/2 right-1/2 -ml-[50vw] -mr-[50vw] rounded-none border-y border-[#1e2e48] h-[45vh] sm:h-[55vh] md:h-[65vh] lg:h-[70vh] xl:h-[75vh]' 
+          isTheaterMode
+            ? 'w-screen relative left-1/2 right-1/2 -ml-[50vw] -mr-[50vw] rounded-none border-y border-[#1e2e48] h-[45vh] sm:h-[55vh] md:h-[65vh] lg:h-[70vh] xl:h-[75vh]'
             : 'w-full rounded-2xl border border-slate-200 dark:border-[#1e2e48]'
         }`}
         style={isTheaterMode ? undefined : { aspectRatio: '16/9' }}
       >
         {/* Loading Spinner Screen */}
-        {isLoading && streamStatus !== 'error' && (
+        {!showUpcomingGate && isLoading && streamStatus !== 'error' && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#07090f]">
             <div className="relative flex items-center justify-center">
               <EightyTwoBadge size={64} speed={1.8} />
             </div>
-            <p className="mt-4 text-xs font-black uppercase tracking-widest text-[#ff6b35] font-mono">82 Live Engine Initializing...</p>
+            <p className="mt-4 text-xs font-black uppercase tracking-widest text-[#ff6b35] font-mono">
+              82 Live Engine Initializing...
+            </p>
             <p className="mt-1 text-[11px] text-slate-400">
-              {isDash ? 'Connecting DASH Live Stream' : isHls ? 'Connecting HLS Direct Stream Feed' : 'Resolving 82 Multi-Server Feed'}
+              {isDash
+                ? useProxy
+                  ? 'Connecting DASH Stream via 82 Proxy'
+                  : 'Connecting DASH Live Stream'
+                : isHls
+                  ? useProxy
+                    ? 'Connecting HLS Feed via 82 Proxy'
+                    : 'Connecting HLS Direct Stream Feed'
+                  : isFlv
+                    ? 'Connecting FLV Live Feed'
+                    : 'Resolving 82 Multi-Server Feed'}
             </p>
           </div>
         )}
 
         {/* Stream Load Error Screen */}
-        {streamStatus === 'error' && (
+        {!showUpcomingGate && streamStatus === 'error' && (
           <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#07090f]/98 px-6 text-center">
             <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl bg-red-500/10 border border-red-500/20">
               <AlertCircle className="h-6 w-6 text-red-400" />
             </div>
             <p className="text-sm font-bold text-white">Stream Server Unavailable</p>
             <p className="mt-1.5 text-xs text-slate-400 max-w-sm">
-              The selected feed is temporarily unreachable. Switch to an alternate server.
+              The selected feed is temporarily unreachable. Switch to an alternate server or retry.
             </p>
             <div className="mt-5 flex gap-2.5">
-              <button
-                onClick={tryNextSource}
-                className="rounded-lg bg-gradient-to-r from-[#ff6b35] to-[#e0531f] px-4 py-2 text-xs font-black text-white hover:from-[#ff8554] hover:to-[#ff6b35] transition-all shadow-lg shadow-[#ff6b35]/25 cursor-pointer"
-              >
-                Switch Server
-              </button>
+              {allChannels.length > 1 && (
+                <button
+                  onClick={manualNextSource}
+                  className="rounded-lg bg-gradient-to-r from-[#ff6b35] to-[#e0531f] px-4 py-2 text-xs font-black text-white hover:from-[#ff8554] hover:to-[#ff6b35] transition-all shadow-lg shadow-[#ff6b35]/25 cursor-pointer"
+                >
+                  Switch Server
+                </button>
+              )}
               <button
                 onClick={reloadStream}
                 className="rounded-lg bg-[#141c2e] border border-[#1e2e48] px-4 py-2 text-xs font-bold text-slate-300 hover:text-white transition-colors cursor-pointer"
@@ -658,82 +778,85 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
           </div>
         )}
 
-        {/* Timeout Screen */}
-        {streamStatus === 'offline' && (
-          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#07090f]/98 px-6 text-center">
-            <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/10 border border-amber-500/20">
-              <AlertCircle className="h-6 w-6 text-amber-400" />
-            </div>
-            <p className="text-sm font-bold text-white">82 Stream Connection Timeout</p>
-            <p className="mt-1.5 text-xs text-slate-400 max-w-sm">
-              The provider response took too long. Switch to an alternate 82 server.
-            </p>
-            <button
-              onClick={tryNextSource}
-              className="mt-5 rounded-lg bg-gradient-to-r from-[#ff6b35] to-[#e0531f] px-4 py-2 text-xs font-black text-white hover:from-[#ff8554] hover:to-[#ff6b35] transition-all shadow-lg shadow-[#ff6b35]/25 cursor-pointer"
-            >
-              Switch Server
-            </button>
-          </div>
-        )}
-
         {/* Video Player or Iframe Embed */}
         {isDirectVideo ? (
           <video
+            key={`${streamType}-${safeChannelIdx}-${useProxy ? 'p' : 'd'}-${reloadNonce}`}
             ref={videoRef}
             className="absolute inset-0 h-full w-full object-contain bg-black cursor-pointer"
             playsInline
             onClick={handlePlayPause}
-            onPlay={() => { setIsPlaying(true); setIsLoading(false); }}
+            onPlay={() => {
+              setIsPlaying(true);
+              setIsLoading(false);
+            }}
             onPause={() => setIsPlaying(false)}
             onWaiting={() => setIsLoading(true)}
-            onPlaying={() => { setIsLoading(false); setIsPlaying(true); setStreamStatus('active'); }}
+            onPlaying={() => {
+              setIsLoading(false);
+              setIsPlaying(true);
+              setStreamStatus('active');
+            }}
           />
-        ) : sandboxShield ? (
-          <iframe
-            key={`${currentUrl}-secured`}
-            ref={iframeRef}
-            src={currentUrl}
-            className="absolute inset-0 h-full w-full"
-            allowFullScreen
-            allow="autoplay; fullscreen; encrypted-media"
-            onLoad={handleLoad}
-            onError={handleError}
-            sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
-          />
-        ) : (
-          <iframe
-            key={`${currentUrl}-compat`}
-            ref={iframeRef}
-            src={currentUrl}
-            className="absolute inset-0 h-full w-full"
-            allowFullScreen
-            allow="autoplay; fullscreen; encrypted-media"
-            onLoad={handleLoad}
-            onError={handleError}
-          />
-        )}
+        ) : !showUpcomingGate && effectiveUrl ? (
+          sandboxShield ? (
+            <iframe
+              key={`${effectiveUrl}-${reloadNonce}-secured`}
+              ref={iframeRef}
+              src={effectiveUrl}
+              className="absolute inset-0 h-full w-full"
+              allowFullScreen
+              allow="autoplay; fullscreen; encrypted-media"
+              onLoad={handleLoad}
+              onError={handleError}
+              sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
+            />
+          ) : (
+            <iframe
+              key={`${effectiveUrl}-${reloadNonce}-compat`}
+              ref={iframeRef}
+              src={effectiveUrl}
+              className="absolute inset-0 h-full w-full"
+              allowFullScreen
+              allow="autoplay; fullscreen; encrypted-media"
+              onLoad={handleLoad}
+              onError={handleError}
+            />
+          )
+        ) : null}
 
         {/* Play Icon Center Overlay (When Paused) */}
-        {isDirectVideo && !isPlaying && (!isLoading || streamStatus === 'active') && streamStatus !== 'error' && (
-          <div 
-            onClick={handlePlayPause}
-            className="absolute inset-0 z-10 flex items-center justify-center bg-black/40 backdrop-blur-[1.5px] cursor-pointer animate-fade-in"
-          >
-            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-[#ff6b35] text-white shadow-[0_0_30px_rgba(255,107,53,0.7)] border border-white/20 transform scale-100 hover:scale-110 active:scale-95 transition-all duration-300">
-              <Play className="h-7 w-7 fill-white ml-1" />
+        {!showUpcomingGate &&
+          isDirectVideo &&
+          !isPlaying &&
+          (!isLoading || streamStatus === 'active') &&
+          streamStatus !== 'error' && (
+            <div
+              onClick={handlePlayPause}
+              className="absolute inset-0 z-10 flex items-center justify-center bg-black/40 backdrop-blur-[1.5px] cursor-pointer animate-fade-in"
+            >
+              <div className="flex h-16 w-16 items-center justify-center rounded-full bg-[#ff6b35] text-white shadow-[0_0_30px_rgba(255,107,53,0.7)] border border-white/20 transform scale-100 hover:scale-110 active:scale-95 transition-all duration-300">
+                <Play className="h-7 w-7 fill-white ml-1" />
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
         {/* Upcoming Status Banner overlay */}
-        {isUpcoming && (
+        {showUpcomingGate && (
           <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/90 px-6 text-center">
             <ShieldAlert className="h-10 w-10 text-[#ff6b35] mb-3" />
             <p className="text-sm font-bold text-white">Fixture Has Not Started Yet</p>
             <p className="mt-1 text-xs text-slate-400 max-w-xs">
               Live stream feeds will synchronize automatically near kick-off.
             </p>
+            {allChannels.length > 0 && (
+              <button
+                onClick={() => setBypassUpcoming(true)}
+                className="mt-4 rounded-lg bg-[#141c2e] hover:bg-[#1e2e48] border border-[#ff6b35]/40 px-4 py-2 text-xs font-bold text-[#ff6b35] transition-colors cursor-pointer"
+              >
+                Check Pre-Match Feed Anyway
+              </button>
+            )}
           </div>
         )}
 
@@ -742,7 +865,7 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
           <span className="rounded-full bg-black/80 backdrop-blur-md border border-[#1e2e48] px-3 py-1 text-xs font-bold text-white shadow-lg">
             {matchTitle}
           </span>
-          {streamStatus === 'active' && matchStatus === 'live' && (
+          {streamStatus === 'active' && (matchStatus === 'live' || bypassUpcoming) && (
             <span className="flex items-center gap-1.5 rounded-full bg-red-600 border border-red-500/30 px-2.5 py-1 text-[10px] font-black uppercase tracking-wider text-white shadow-lg animate-pulse">
               <span className="h-1.5 w-1.5 rounded-full bg-white" />
               82 Live Stream
@@ -751,9 +874,8 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
         </div>
 
         {/* CUSTOM VIDEO CONTROLS OVERLAY (Only for Direct Video) */}
-        {isDirectVideo && streamStatus === 'active' && (
+        {!showUpcomingGate && isDirectVideo && streamStatus === 'active' && (
           <div className="absolute bottom-0 left-0 right-0 z-20 p-4 bg-gradient-to-t from-black/95 via-black/40 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col gap-2.5">
-            
             {/* Live timeline indicator */}
             <div className="flex items-center gap-3">
               <div className="h-1.5 flex-1 rounded-full bg-slate-800 overflow-hidden relative">
@@ -768,23 +890,27 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
             {/* Custom Control Buttons Toolbar */}
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3.5">
-                {/* Play/Pause Button */}
                 <button
                   onClick={handlePlayPause}
                   className="rounded-lg bg-white/10 hover:bg-white/20 p-2 text-white transition-all active:scale-90 cursor-pointer"
-                  title={isPlaying ? "Pause" : "Play"}
+                  title={isPlaying ? 'Pause' : 'Play'}
                 >
                   {isPlaying ? <Pause className="h-4 w-4 fill-white" /> : <Play className="h-4 w-4 fill-white" />}
                 </button>
 
-                {/* Volume / Mute slider control */}
                 <div className="flex items-center gap-2 group/volume">
                   <button
                     onClick={handleMuteToggle}
                     className="rounded-lg bg-white/10 hover:bg-white/20 p-2 text-white transition-all active:scale-90 cursor-pointer"
-                    title={isMuted ? "Unmute" : "Mute"}
+                    title={isMuted ? 'Unmute' : 'Mute'}
                   >
-                    {isMuted ? <VolumeX className="h-4 w-4 text-slate-400" /> : volume < 0.4 ? <Volume1 className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                    {isMuted ? (
+                      <VolumeX className="h-4 w-4 text-slate-400" />
+                    ) : volume < 0.4 ? (
+                      <Volume1 className="h-4 w-4" />
+                    ) : (
+                      <Volume2 className="h-4 w-4" />
+                    )}
                   </button>
                   <input
                     type="range"
@@ -797,14 +923,12 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
                   />
                 </div>
 
-                {/* Status Indicator */}
                 <span className="inline-flex items-center gap-1.5 rounded-md bg-[#ff6b35]/15 border border-[#ff6b35]/30 px-2 py-0.5 text-[9px] font-black uppercase tracking-widest text-[#ff6b35]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#ff6b35] animate-ping" />
-                  {isDash ? '82 DASH Ultra Player' : '82 Ultra-Low Latency Player'}
+                  {engineLabel}
                 </span>
               </div>
 
-              {/* Right panel controls */}
               <div className="flex items-center gap-2">
                 <button
                   onClick={reloadStream}
@@ -822,7 +946,6 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
                 </button>
               </div>
             </div>
-
           </div>
         )}
       </div>
@@ -832,7 +955,7 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
         <div className="bg-orange-50 dark:bg-[#141c2e] border border-orange-200 dark:border-[#ff6b35]/25 rounded-xl p-4 text-xs text-slate-700 dark:text-slate-300 leading-relaxed animate-fade-in space-y-2.5 shadow-sm">
           <div className="flex items-center gap-2 text-[#ff6b35] font-black">
             <Shield className="h-4 w-4 text-[#ff6b35]" />
-            <span>82 Ad-Shield Active (Popup & Ad Blocker)</span>
+            <span>82 Ad-Shield Active (Popup &amp; Ad Blocker)</span>
           </div>
           <p className="text-[11.5px] text-slate-600 dark:text-[#8a96b8] leading-normal">
             The stream is contained in a secure sandbox preventing unauthorized redirects and intrusive advertisements.
@@ -842,8 +965,6 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
 
       {/* Dynamic Action Toolbar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 glass-panel p-4 rounded-xl shadow-md border border-slate-200/80 dark:border-[#1e2e48]">
-        
-        {/* Left Side: Security Warning or Ad-Shield Toggle */}
         {!isDirectVideo ? (
           <div className="flex items-center gap-3 bg-slate-100 dark:bg-[#07090f] p-2.5 rounded-lg border border-slate-200 dark:border-[#1e2e48] w-full lg:w-auto shadow-inner">
             <div className="flex flex-col text-left">
@@ -854,7 +975,7 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
                 </span>
               </div>
               <span className="text-[9px] text-slate-500 dark:text-[#8a96b8] mt-0.5 leading-none block">
-                {sandboxShield ? "Blocking redirects & popups" : "Standard playback mode"}
+                {sandboxShield ? 'Blocking redirects & popups' : 'Standard playback mode'}
               </span>
             </div>
             <button
@@ -874,7 +995,8 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
           <div className="flex items-center gap-2.5 text-left bg-slate-100 dark:bg-[#07090f] p-2.5 rounded-lg border border-slate-200 dark:border-[#1e2e48] w-full lg:w-auto shadow-inner">
             <div className="flex flex-col text-left">
               <span className="text-[10px] font-black uppercase tracking-wider text-[#ff6b35]">
-                {isDash ? '82 DASH Ultra Player' : '82 Native Player Active'}
+                {engineLabel}
+                {useProxy ? ' · Proxy Relay' : ''}
               </span>
               <span className="text-[10px] text-slate-500 dark:text-[#8a96b8] mt-0.5 leading-none block">
                 Direct live stream feed decoded with zero advertisements.
@@ -883,9 +1005,7 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
           </div>
         )}
 
-        {/* Right Side: Viewport Controls Group */}
         <div className="flex items-center gap-2 bg-slate-100 dark:bg-[#07090f] p-1.5 rounded-lg border border-slate-200 dark:border-[#1e2e48] w-full lg:w-auto justify-end shadow-inner">
-          {/* Refresh button */}
           <button
             onClick={reloadStream}
             className="rounded-md bg-white dark:bg-[#141c2e] hover:bg-slate-50 dark:hover:bg-[#1a2540] px-3 py-1.5 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white transition-all active:scale-95 flex items-center gap-1.5 text-xs font-black border border-slate-200 dark:border-[#1e2e48] shadow-sm cursor-pointer"
@@ -895,21 +1015,19 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
             <span>Reload</span>
           </button>
 
-          {/* Theater Mode Toggle button */}
           <button
             onClick={() => setIsTheaterMode(!isTheaterMode)}
             className={`rounded-md px-3 py-1.5 transition-all active:scale-95 flex items-center gap-1.5 text-xs font-black border cursor-pointer ${
-              isTheaterMode 
-                ? 'border-[#ff6b35]/50 bg-[#ff6b35]/15 text-[#ff6b35] shadow-sm' 
+              isTheaterMode
+                ? 'border-[#ff6b35]/50 bg-[#ff6b35]/15 text-[#ff6b35] shadow-sm'
                 : 'border-slate-200 dark:border-[#1e2e48] bg-white dark:bg-[#141c2e] hover:bg-slate-50 dark:hover:bg-[#1a2540] text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white shadow-sm'
             }`}
-            title={isTheaterMode ? "Exit Theater Mode" : "Enter Theater Mode"}
+            title={isTheaterMode ? 'Exit Theater Mode' : 'Enter Theater Mode'}
           >
             <Cpu className={`h-3.5 w-3.5 ${isTheaterMode ? 'animate-pulse text-[#ff6b35]' : ''}`} />
-            <span>{isTheaterMode ? "Normal" : "Theater"}</span>
+            <span>{isTheaterMode ? 'Normal' : 'Theater'}</span>
           </button>
 
-          {/* Fullscreen button */}
           <button
             onClick={toggleFullscreen}
             className="rounded-md bg-white dark:bg-[#141c2e] hover:bg-slate-50 dark:hover:bg-[#1a2540] px-3 py-1.5 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white transition-all active:scale-95 flex items-center gap-1.5 text-xs font-black border border-slate-200 dark:border-[#1e2e48] shadow-sm cursor-pointer"
@@ -919,7 +1037,6 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
             <span>Fullscreen</span>
           </button>
         </div>
-
       </div>
 
       {/* Dedicated Servers Selection Panel */}
@@ -932,40 +1049,65 @@ export default function StreamPlayer({ streamUrl, channels, matchTitle, matchSta
                 82 Stream Servers Available ({allChannels.length})
               </span>
               <span className="text-[9px] text-slate-500 dark:text-slate-500 font-semibold leading-none normal-case">
-                Supported: <span className="text-[#ff6b35] font-black">HD 1080p</span> &middot; <span className="text-slate-400 font-bold">Standard 720p/480p</span>
+                Supported: <span className="text-[#ff6b35] font-black">HD 1080p</span> &middot;{' '}
+                <span className="text-slate-400 font-bold">DASH / HLS / FLV</span>
               </span>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
-              {allChannels.map((ch, idx) => (
-                <button
-                  key={idx}
-                  onClick={() => { attemptsRef.current = 0; setActiveChannel(idx); }}
-                  className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-black transition-all cursor-pointer ${
-                    activeChannel === idx
-                      ? 'border-[#ff6b35] bg-[#ff6b35]/15 text-[#ff6b35] shadow-md shadow-[#ff6b35]/20 scale-[1.02]'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#1e2e48] dark:bg-[#07090f] dark:text-slate-400 dark:hover:bg-[#141c2e] dark:hover:text-white'
-                  }`}
-                >
-                  <span className={`h-1.5 w-1.5 rounded-full ${activeChannel === idx ? 'bg-[#ff6b35] animate-pulse' : 'bg-slate-400 dark:bg-slate-700'}`} />
-                  <span>{ch.name || `82 Server ${idx + 1}`}</span>
-                  <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded ${
-                    ch.url?.includes('.m3u8')
-                      ? 'text-emerald-400 bg-emerald-500/15'
-                      : ch.url?.includes('.mpd')
+              {allChannels.map((ch, idx) => {
+                const chType = resolveChannelStreamType(ch, ch.url);
+                const badgeText =
+                  chType === 'hls'
+                    ? 'HLS'
+                    : chType === 'dash'
+                      ? 'DASH'
+                      : chType === 'flv'
+                        ? 'FLV'
+                        : ch.quality || 'HD';
+                const badgeColors =
+                  chType === 'hls'
+                    ? 'text-emerald-400 bg-emerald-500/15'
+                    : chType === 'dash'
                       ? 'text-cyan-400 bg-cyan-500/15'
-                      : 'text-[#ff6b35] bg-[#ff6b35]/15'
-                  }`}>
-                    {ch.url?.includes('.m3u8') ? 'HLS' : (ch.url?.includes('.mpd') ? 'DASH' : (ch.quality || 'HD'))}
-                  </span>
-                </button>
-              ))}
+                      : chType === 'flv'
+                        ? 'text-amber-400 bg-amber-500/15'
+                        : 'text-[#ff6b35] bg-[#ff6b35]/15';
+
+                return (
+                  <button
+                    key={`${ch.url}-${idx}`}
+                    onClick={() => {
+                      attemptsRef.current = 0;
+                      setActiveChannel(idx);
+                    }}
+                    className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-black transition-all cursor-pointer ${
+                      safeChannelIdx === idx
+                        ? 'border-[#ff6b35] bg-[#ff6b35]/15 text-[#ff6b35] shadow-md shadow-[#ff6b35]/20 scale-[1.02]'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#1e2e48] dark:bg-[#07090f] dark:text-slate-400 dark:hover:bg-[#141c2e] dark:hover:text-white'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        safeChannelIdx === idx
+                          ? 'bg-[#ff6b35] animate-pulse'
+                          : ch.health === 'live'
+                            ? 'bg-emerald-500'
+                            : 'bg-slate-400 dark:bg-slate-700'
+                      }`}
+                    />
+                    <span>{ch.name || `82 Server ${idx + 1}`}</span>
+                    <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded ${badgeColors}`}>
+                      {badgeText}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         ) : (
           <span className="text-xs text-slate-500 font-semibold">Resolving 82 stream feeds...</span>
         )}
       </div>
-
     </div>
   );
 }

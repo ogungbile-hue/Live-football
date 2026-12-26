@@ -1,3 +1,7 @@
+export type StreamType = 'hls' | 'dash' | 'flv' | 'mp4' | 'iframe';
+
+export type StreamHealth = 'live' | 'unverified' | 'placeholder' | 'dead';
+
 export interface Team {
   name: string;
   badge: string;
@@ -9,6 +13,8 @@ export interface StreamSource {
   url: string;
   label: string;
   quality?: string;
+  streamType?: StreamType;
+  isPlaceholder?: boolean;
   drm?: {
     kid: string;
     key: string;
@@ -20,6 +26,12 @@ export interface Channel {
   name: string;
   url: string;
   proxiedUrl?: string;
+  proxyUrl?: string;
+  dashProxyBase?: string;
+  preferProxy?: boolean;
+  streamType?: StreamType;
+  health?: StreamHealth;
+  isPlaceholder?: boolean;
   provider?: string;
   quality?: string;
   drm?: {
@@ -33,7 +45,7 @@ export interface Match {
   id: string;
   title: string;
   sport: string;
-  status: 'live' | 'upcoming';
+  status: 'live' | 'upcoming' | 'finished';
   timestamp: number;
   tournament: string;
   country: string;

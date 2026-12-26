@@ -171,9 +171,24 @@ export function getCountryForLeague(leagueName: string): string {
 
 export function normalizeTeamName(name: string): string {
   if (!name) return '';
-  const lower = name.toLowerCase().trim();
+  const lower = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[-_/]+/g, ' ')
+    .trim()
+    .replace(/\bman\s+utd\b|\bman\s+united\b/g, 'manchester united')
+    .replace(/\bman\s+city\b/g, 'manchester city')
+    .replace(/\bwolves\b/g, 'wolverhampton')
+    .replace(/\bspurs\b/g, 'tottenham')
+    .replace(/\bpsg\b/g, 'paris saint germain')
+    .replace(/\bqpr\b/g, 'queens park rangers')
+    .replace(/\bnott'?m\b/g, 'nottingham')
+    .replace(/\bsheff\b/g, 'sheffield')
+    .replace(/\bwest\s+brom\b/g, 'west bromwich')
+    .replace(/\butd\b/g, 'united');
   const stripped = lower
-    .replace(/\b(fc|cf|sc|ac|afc|ssc|ud|cd|ec|rc|assoc|atletico|atlético)\b/g, '')
+    .replace(/\b(fc|cf|sc|ac|afc|ssc|ud|cd|ec|rc|assoc|atletico)\b/g, '')
     .replace(/\b(team|club|real|sport|sporting|racing|race|union|united|city)\b/g, '')
     .replace(/['´`]/g, '')
     .replace(/[^a-z0-9\s]/g, '')

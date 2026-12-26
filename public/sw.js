@@ -1,8 +1,7 @@
-const CACHE_NAME = 'eightytwo-live-football-v1';
+const CACHE_NAME = 'eightytwo-live-football-v2';
 const OFFLINE_URL = '/offline.html';
 
 const ASSETS_TO_CACHE = [
-  '/',
   '/offline.html'
 ];
 
@@ -31,31 +30,29 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Only handle GET requests and skip Next.js static chunks/web sockets or dev hot reloads
+  if (event.request.method !== 'GET') return;
+
+  let url;
+  try {
+    url = new URL(event.request.url);
+  } catch {
+    return;
+  }
+
+  // NEVER intercept cross-origin video streams/manifests/CDNs or API/stream-proxy routes
   if (
-    event.request.method !== 'GET' || 
-    event.request.url.includes('/_next/') || 
-    event.request.url.includes('webpack') ||
-    event.request.url.includes('chrome-extension')
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/_next/') ||
+    url.pathname.includes('webpack')
   ) {
     return;
   }
 
-  event.respondWith(
-    fetch(event.request)
-      .catch(() => {
-        return caches.match(event.request).then((cachedResponse) => {
-          if (cachedResponse) {
-            return cachedResponse;
-          }
-          if (event.request.mode === 'navigate') {
-            return caches.match(OFFLINE_URL);
-          }
-          return new Response('Offline Connection Lost', { 
-            status: 480, 
-            headers: { 'Content-Type': 'text/plain' } 
-          });
-        });
-      })
-  );
+  // Only provide offline fallback for top-level page navigations
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request).catch(() => caches.match(OFFLINE_URL))
+    );
+  }
 });

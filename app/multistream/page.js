@@ -3,6 +3,13 @@
 import { useState, useEffect, useRef } from 'react';
 import { Play, Volume2, VolumeX, Maximize, X, Plus, Search, RefreshCw, Layers, ShieldAlert, Cpu } from 'lucide-react';
 import Link from 'next/link';
+import {
+  loadHlsJs,
+  loadShakaPlayer,
+  loadMpegtsJs,
+  resolveChannelStreamType,
+  sanitizeDrmKeys,
+} from '@/lib/utils/playerScripts';
 
 export default function MultiStreamPage() {
   const [slots, setSlots] = useState([null, null, null, null]);
@@ -359,7 +366,8 @@ function MultiStreamSlot({ slotData, slotIndex, size, onResize, onRemove }) {
   const [muted, setMuted] = useState(slotIndex > 0); // Mute slot 2, 3, 4 by default so they don't blast concurrently!
   const [isPlaying, setIsPlaying] = useState(true);
   const [sandboxShield, setSandboxShield] = useState(false);
-  const [hlsLoaded, setHlsLoaded] = useState(false);
+  const [forcedProxyMap, setForcedProxyMap] = useState({});
+  const [reloadNonce, setReloadNonce] = useState(0);
   
   // Custom Hover State & Gestures
   const [isHovered, setIsHovered] = useState(false);
@@ -372,15 +380,29 @@ function MultiStreamSlot({ slotData, slotIndex, size, onResize, onRemove }) {
 
   const videoRef = useRef(null);
   const hlsRef = useRef(null);
+  const shakaRef = useRef(null);
+  const mpegtsRef = useRef(null);
+  const destroyChainRef = useRef(Promise.resolve());
+  const attemptsRef = useRef(0);
 
   const activeStream = streams[activeStreamIdx];
-  const streamUrl = activeStream?.proxiedUrl || activeStream?.url;
-  const isDirectHls = streamUrl && (
-    streamUrl.includes('.m3u8') || 
-    streamUrl.includes('.mpd') || 
-    streamUrl.includes('/hls/') || 
-    streamUrl.includes('.mp4')
+  const rawStreamUrl = activeStream?.url || activeStream?.proxiedUrl || '';
+  const streamType = resolveChannelStreamType(activeStream, rawStreamUrl);
+  const isDash = streamType === 'dash';
+  const isHls = streamType === 'hls';
+  const isFlv = streamType === 'flv';
+  const isMp4 = streamType === 'mp4';
+  const isDirectHls = Boolean(rawStreamUrl && (isDash || isHls || isFlv || isMp4));
+
+  const canUseProxy = Boolean(
+    isDash ? activeStream?.dashProxyBase : activeStream?.proxyUrl
   );
+  const useProxy = Boolean(
+    canUseProxy && (forcedProxyMap[activeStreamIdx] || activeStream?.preferProxy)
+  );
+  const streamUrl = !isDash && useProxy && activeStream?.proxyUrl
+    ? activeStream.proxyUrl
+    : rawStreamUrl;
 
   const showToast = (message) => {
     setGestureToast(message);
@@ -434,25 +456,13 @@ function MultiStreamSlot({ slotData, slotIndex, size, onResize, onRemove }) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isHovered, streams, activeStreamIdx, muted, streamUrl, isDirectHls]);
 
-  // Load HLS Client script if HLS stream is resolved
-  useEffect(() => {
-    if (!isDirectHls) return;
-    if (window.Hls) {
-      setHlsLoaded(true);
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.4.0/dist/hls.min.js';
-    script.async = true;
-    script.onload = () => setHlsLoaded(true);
-    document.body.appendChild(script);
-  }, [isDirectHls]);
-
   // Resolve streams from custom stream API endpoint
   useEffect(() => {
     const resolveStreams = async () => {
       setResolving(true);
       setError(null);
+      setForcedProxyMap({});
+      attemptsRef.current = 0;
       try {
         const res = await fetch(`/api/streams/${slotData.id}`);
         const data = await res.json();
@@ -473,43 +483,197 @@ function MultiStreamSlot({ slotData, slotIndex, size, onResize, onRemove }) {
     resolveStreams();
   }, [slotData.id]);
 
-  // HLS Direct Playback setup
+  // Unified Direct Video Playback setup (DASH + ClearKey, HLS, FLV, MP4)
   useEffect(() => {
-    if (!isDirectHls || !hlsLoaded || !videoRef.current) return;
+    if (!isDirectHls || !streamUrl || !videoRef.current) return;
 
     const video = videoRef.current;
-    
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
-    }
+    let cancelled = false;
+    let handledFailure = false;
 
-    video.muted = muted;
-    setIsPlaying(true);
-
-    if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      video.src = streamUrl;
-      video.play().catch(() => {});
-    } else if (window.Hls) {
-      const hls = new window.Hls({
-        maxBufferSize: 10 * 1024 * 1024,
-        maxBufferLength: 15,
-      });
-      hlsRef.current = hls;
-      hls.loadSource(streamUrl);
-      hls.attachMedia(video);
-      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-        video.play().catch(() => {});
-      });
-    }
-
-    return () => {
-      if (hlsRef.current) {
-        hlsRef.current.destroy();
-        hlsRef.current = null;
+    const failOver = () => {
+      if (cancelled || handledFailure) return;
+      handledFailure = true;
+      if (!useProxy && canUseProxy) {
+        setForcedProxyMap((prev) => ({ ...prev, [activeStreamIdx]: true }));
+        return;
+      }
+      attemptsRef.current += 1;
+      if (streams.length > 1 && attemptsRef.current < streams.length) {
+        setActiveStreamIdx((prev) => (prev + 1) % streams.length);
+      } else {
+        setError('Stream temporarily unavailable. Click Reload or switch server.');
       }
     };
-  }, [streamUrl, isDirectHls, hlsLoaded, muted]);
+
+    const teardown = async () => {
+      if (hlsRef.current) {
+        try { hlsRef.current.destroy(); } catch {}
+        hlsRef.current = null;
+      }
+      if (mpegtsRef.current) {
+        try {
+          mpegtsRef.current.pause();
+          mpegtsRef.current.unload();
+          mpegtsRef.current.detachMediaElement();
+          mpegtsRef.current.destroy();
+        } catch {}
+        mpegtsRef.current = null;
+      }
+      if (shakaRef.current) {
+        const prev = shakaRef.current;
+        shakaRef.current = null;
+        try { await prev.destroy(); } catch {}
+      }
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {}
+    };
+
+    const startPlayback = async () => {
+      await destroyChainRef.current;
+      if (cancelled) return;
+      await teardown();
+      if (cancelled) return;
+
+      video.muted = muted;
+      setIsPlaying(true);
+
+      const safePlay = () => {
+        video.play().catch(() => {
+          video.muted = true;
+          setMuted(true);
+          video.play().catch(() => {});
+        });
+      };
+
+      if (isDash) {
+        try {
+          await loadShakaPlayer();
+          if (cancelled) return;
+          const player = new window.shaka.Player();
+          shakaRef.current = player;
+          await player.attach(video);
+          if (cancelled) { player.destroy().catch(() => {}); return; }
+
+          if (useProxy && activeStream?.dashProxyBase) {
+            let manifestOrigin = '';
+            try { manifestOrigin = new URL(streamUrl).origin; } catch {}
+            if (manifestOrigin) {
+              const proxyBase = activeStream.dashProxyBase;
+              player.getNetworkingEngine()?.registerRequestFilter((_type, req) => {
+                req.uris = req.uris.map((u) => {
+                  try {
+                    if (new URL(u).origin === manifestOrigin) {
+                      return `${proxyBase}&target=${encodeURIComponent(u)}`;
+                    }
+                  } catch {}
+                  return u;
+                });
+              });
+            }
+          }
+
+          const cleanDrm = sanitizeDrmKeys(activeStream?.drm);
+          player.configure({
+            drm: cleanDrm ? { clearKeys: { [cleanDrm.kid]: cleanDrm.key } } : undefined,
+            streaming: {
+              bufferingGoal: 15,
+              rebufferingGoal: 2,
+              ignoreTextStreamFailures: true,
+              retryParameters: { maxAttempts: 2, baseDelay: 800, timeout: 8000 },
+            },
+            manifest: {
+              dash: { autoCorrectDrift: true, ignoreMinBufferTime: true },
+            },
+          });
+          player.addEventListener('error', (ev) => {
+            const err = ev.detail || ev;
+            if (err?.severity === 1) return;
+            failOver();
+          });
+          await player.load(streamUrl);
+          if (!cancelled) {
+            attemptsRef.current = 0;
+            safePlay();
+          }
+        } catch (err) {
+          if (err?.code !== 7000) failOver();
+        }
+        return;
+      }
+
+      if (isHls) {
+        try {
+          await loadHlsJs();
+        } catch {}
+        if (cancelled) return;
+
+        if (window.Hls?.isSupported?.()) {
+          const hls = new window.Hls({
+            maxBufferSize: 15 * 1024 * 1024,
+            maxBufferLength: 15,
+            manifestLoadingMaxRetry: 1,
+          });
+          hlsRef.current = hls;
+          hls.loadSource(streamUrl);
+          hls.attachMedia(video);
+          hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+            attemptsRef.current = 0;
+            safePlay();
+          });
+          hls.on(window.Hls.Events.ERROR, (_ev, data) => {
+            if (data.fatal) failOver();
+          });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          video.src = streamUrl;
+          safePlay();
+        } else {
+          failOver();
+        }
+        return;
+      }
+
+      if (isFlv) {
+        try {
+          await loadMpegtsJs();
+          if (cancelled || !window.mpegts?.isSupported?.()) { failOver(); return; }
+          const player = window.mpegts.createPlayer(
+            { type: rawStreamUrl.toLowerCase().includes('.ts') ? 'mpegts' : 'flv', isLive: true, url: streamUrl },
+            { enableWorker: true, enableStashBuffer: false, liveBufferLatencyChasing: true }
+          );
+          mpegtsRef.current = player;
+          player.on(window.mpegts.Events.ERROR, () => failOver());
+          player.attachMediaElement(video);
+          player.load();
+          safePlay();
+        } catch {
+          failOver();
+        }
+        return;
+      }
+
+      if (isMp4) {
+        video.src = streamUrl;
+        safePlay();
+      }
+    };
+
+    startPlayback();
+
+    return () => {
+      cancelled = true;
+      destroyChainRef.current = destroyChainRef.current.catch(() => {}).then(() => teardown());
+    };
+  }, [streamUrl, rawStreamUrl, isDirectHls, isDash, isHls, isFlv, isMp4, useProxy, canUseProxy, activeStreamIdx, activeStream?.dashProxyBase, activeStream?.drm?.kid, activeStream?.drm?.key, streams.length, reloadNonce]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.muted = muted;
+    }
+  }, [muted]);
 
   // Volume toggle
   const toggleMute = () => {
@@ -538,16 +702,11 @@ function MultiStreamSlot({ slotData, slotIndex, size, onResize, onRemove }) {
   };
 
   const reloadFeed = () => {
-    if (videoRef.current && isDirectHls) {
-      if (hlsRef.current) {
-        hlsRef.current.loadSource(streamUrl);
-        hlsRef.current.startLoad();
-      } else {
-        videoRef.current.src = streamUrl;
-        videoRef.current.load();
-      }
+    attemptsRef.current = 0;
+    setError(null);
+    if (isDirectHls) {
+      setReloadNonce((n) => n + 1);
     } else {
-      // Toggle key reload for iframe components
       const curr = activeStreamIdx;
       setActiveStreamIdx(-1);
       setTimeout(() => setActiveStreamIdx(curr), 50);
@@ -783,6 +942,7 @@ function MultiStreamSlot({ slotData, slotIndex, size, onResize, onRemove }) {
           </div>
         ) : isDirectHls ? (
           <video
+            key={`${streamType}-${activeStreamIdx}-${useProxy ? 'p' : 'd'}-${reloadNonce}`}
             ref={videoRef}
             className="absolute inset-0 h-full w-full object-contain cursor-pointer"
             playsInline

@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getMatchDetails, resolveAllStreams } from '@/lib/streamEngine';
+import { createSignedProxyUrl, createOriginScopedProxyBase, detectStreamTypeFromUrl } from '@/lib/streamProxy';
 
-export const revalidate = 15; // stream links change less frequently, 15s is safe
+export const dynamic = 'force-dynamic';
 
 export async function GET(
   request: NextRequest,
@@ -18,31 +19,42 @@ export async function GET(
     const awayTeam = match.awayTeam?.name || '';
 
     const resolved = await resolveAllStreams(match.title, matchId, homeTeam, awayTeam, match);
+    const primary = resolved.channels[0];
 
     return NextResponse.json({
       matchTitle: match.title,
       matchStatus: match.status,
       streams: resolved.channels || [],
-      defaultUrl: resolved.proxiedUrl,
-      isDirectHls: resolved.proxiedUrl.includes('.m3u8') || resolved.proxiedUrl.includes('.mpd') || resolved.proxiedUrl.includes('.mp4')
+      defaultUrl: resolved.proxiedUrl || resolved.url,
+      isDirectHls: primary ? primary.streamType !== 'iframe' : false,
     });
   } catch (err: any) {
     const fallbackMatch = await getMatchDetails(matchId);
     if (fallbackMatch?.sources && fallbackMatch.sources.length > 0) {
-      const fallbackChannels = fallbackMatch.sources.map((s, idx) => ({
-        name: s.label || `82 Server ${idx + 1}`,
-        url: s.url,
-        proxiedUrl: s.url,
-        quality: s.quality || 'HD',
-        drm: s.drm,
-        headers: s.headers,
-      }));
+      const fallbackChannels = fallbackMatch.sources.map((s, idx) => {
+        const streamType = s.streamType || detectStreamTypeFromUrl(s.url);
+        const proxyUrl = streamType !== 'iframe' ? createSignedProxyUrl(s.url, s.headers) : undefined;
+        const dashProxyBase = streamType === 'dash' ? createOriginScopedProxyBase(s.url, s.headers) : undefined;
+        const preferProxy = s.url.startsWith('http://') || Boolean(s.headers && Object.keys(s.headers).length > 0);
+        return {
+          name: s.label || `82 Server ${idx + 1}`,
+          url: s.url,
+          proxiedUrl: preferProxy && proxyUrl ? proxyUrl : s.url,
+          proxyUrl,
+          dashProxyBase,
+          preferProxy,
+          streamType,
+          quality: s.quality || 'HD',
+          drm: s.drm,
+          headers: s.headers,
+        };
+      });
       return NextResponse.json({
         matchTitle: fallbackMatch.title,
         matchStatus: fallbackMatch.status,
         streams: fallbackChannels,
-        defaultUrl: fallbackChannels[0].url,
-        isDirectHls: true,
+        defaultUrl: fallbackChannels[0].proxiedUrl || fallbackChannels[0].url,
+        isDirectHls: fallbackChannels[0].streamType !== 'iframe',
       });
     }
     return NextResponse.json(

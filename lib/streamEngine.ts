@@ -1,14 +1,27 @@
 import crypto from 'crypto';
 import logger from './logger';
-import { Match, Channel } from './types';
+import { Match, Channel, StreamHealth, StreamType } from './types';
 import { getMatchStats, getLeagues, getTopTeams } from './providers/watchFooty';
-import { CdnLiveProvider } from './providers/cdnLive';
 import { SportsDataProvider } from './providers/sportsData';
 import { enrichMatchesWithLiveScores } from './providers/espnScores';
 import { getCacheManager } from './cache/cacheManager';
 import { teamsMatch } from './utils/matching';
+import {
+  sanitizeStreamUrl,
+  isPlaceholderStreamUrl,
+  detectStreamTypeFromUrl,
+  isSafeUpstreamUrl,
+  createSignedProxyUrl,
+  createOriginScopedProxyBase,
+} from './streamProxy';
 
 const SECRET_KEY = process.env.STREAM_SECRET || 'default_stream_hmac_secret_key_123_abc';
+const PROBE_TIMEOUT_MS = 3500;
+const MAX_CONCURRENT_PROBES = 15;
+const PROBE_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const PREMIUM_NETWORK_REGEX =
+  /PEACOCK|NBC|SKY|FUBO|TNT|BEIN|PARAMOUNT|SUPERSPORT|DAZN|CANAL|OPTUS|PREMIER|ESPN|TSN|CBS|FOX|STAN|EUROSPORT|NOVA|SPORTDIGITAL|SETANTA/i;
 
 export { getMatchStats, getLeagues, getTopTeams };
 
@@ -26,11 +39,171 @@ export function getStreamRedirectUrl(originalUrl: string): string {
   return `/api/stream-redirect?u=${encoded}&expires=${expires}&sig=${signature}`;
 }
 
+export interface StreamProbeResult {
+  health: StreamHealth;
+  detectedType: StreamType;
+  preferProxy: boolean;
+}
+
+async function readHeadSnippet(res: Response, maxBytes: number = 1024): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    // Ignore stream abort/cancel errors
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  if (chunks.length === 0) return '';
+  const merged = new Uint8Array(Math.min(total, maxBytes));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const slice = chunk.subarray(0, merged.byteLength - offset);
+    merged.set(slice, offset);
+    offset += slice.byteLength;
+    if (offset >= merged.byteLength) break;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+}
+
+/**
+ * Lightweight parallel probe of a stream manifest/endpoint.
+ * Detects dead 403/404/503/Cloudflare HTML responses, missing CORS headers,
+ * static VOD placeholders, and true stream format (HLS/DASH/FLV/MP4).
+ */
+export async function probeStreamHealth(channel: Channel): Promise<StreamProbeResult> {
+  const url = channel.url;
+  const fallbackType: StreamType = channel.streamType || detectStreamTypeFromUrl(url);
+  const hasCustomHeaders = Boolean(
+    channel.headers && (channel.headers['Referer'] || channel.headers['User-Agent'] || channel.headers['Origin'])
+  );
+  const isHttpOnly = url.startsWith('http://');
+
+  if (channel.isPlaceholder || isPlaceholderStreamUrl(url)) {
+    return { health: 'placeholder', detectedType: fallbackType, preferProxy: isHttpOnly || hasCustomHeaders };
+  }
+
+  if (!isSafeUpstreamUrl(url)) {
+    return { health: 'dead', detectedType: fallbackType, preferProxy: false };
+  }
+
+  const cache = getCacheManager();
+  const cacheKey = `stream_probe_v1_${url}`;
+  const cached = await cache.get<StreamProbeResult>(cacheKey);
+  if (cached) return cached;
+
+  const headers: Record<string, string> = {
+    'User-Agent': channel.headers?.['User-Agent'] || PROBE_UA,
+    Accept: '*/*',
+  };
+  if (channel.headers?.['Referer']) headers['Referer'] = channel.headers['Referer'];
+  if (channel.headers?.['Origin']) headers['Origin'] = channel.headers['Origin'];
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers,
+      redirect: 'follow',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+
+    if (!res.ok && res.status !== 206) {
+      res.body?.cancel().catch(() => {});
+      const result: StreamProbeResult = {
+        health: 'dead',
+        detectedType: fallbackType,
+        preferProxy: false,
+      };
+      await cache.set(cacheKey, result, 45);
+      return result;
+    }
+
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const acao = (res.headers.get('access-control-allow-origin') || '').trim();
+    const corsOpen = acao === '*';
+    const preferProxy = !corsOpen || isHttpOnly || hasCustomHeaders;
+
+    // Binary streaming formats: don't decode body as text
+    if (
+      ct.includes('video/x-flv') ||
+      ct.includes('video/mp2t') ||
+      (fallbackType === 'flv' && (ct.includes('octet-stream') || ct === ''))
+    ) {
+      res.body?.cancel().catch(() => {});
+      const result: StreamProbeResult = { health: 'live', detectedType: 'flv', preferProxy };
+      await cache.set(cacheKey, result, 45);
+      return result;
+    }
+
+    if (ct.includes('video/mp4')) {
+      res.body?.cancel().catch(() => {});
+      const result: StreamProbeResult = { health: 'live', detectedType: 'mp4', preferProxy };
+      await cache.set(cacheKey, result, 45);
+      return result;
+    }
+
+    const snippet = await readHeadSnippet(res, 1024);
+
+    if (snippet.includes('#EXTM3U')) {
+      // Detect tiny static VOD placeholders (e.g. 2-3 segment looping bumper with #EXT-X-ENDLIST)
+      const segCount = (snippet.match(/#EXTINF:/g) || []).length;
+      const isShortVodBumper = snippet.includes('#EXT-X-ENDLIST') && segCount > 0 && segCount <= 4;
+      const result: StreamProbeResult = {
+        health: isShortVodBumper ? 'placeholder' : 'live',
+        detectedType: 'hls',
+        preferProxy,
+      };
+      await cache.set(cacheKey, result, 45);
+      return result;
+    }
+
+    if (snippet.includes('<MPD') || ct.includes('dash+xml')) {
+      const result: StreamProbeResult = { health: 'live', detectedType: 'dash', preferProxy };
+      await cache.set(cacheKey, result, 45);
+      return result;
+    }
+
+    // Direct stream URL returning HTML (Cloudflare challenge / error page / login wall) is unplayable
+    if (ct.includes('text/html') || snippet.trimStart().startsWith('<!DOCTYPE') || snippet.trimStart().startsWith('<html')) {
+      const isDirectCandidate = fallbackType !== 'iframe';
+      const result: StreamProbeResult = {
+        health: isDirectCandidate ? 'dead' : 'unverified',
+        detectedType: isDirectCandidate ? fallbackType : 'iframe',
+        preferProxy: false,
+      };
+      await cache.set(cacheKey, result, 45);
+      return result;
+    }
+
+    const result: StreamProbeResult = { health: 'unverified', detectedType: fallbackType, preferProxy };
+    await cache.set(cacheKey, result, 30);
+    return result;
+  } catch {
+    // Timeout or transient network failure on server: keep as unverified fallback (browser IP may differ)
+    const result: StreamProbeResult = {
+      health: 'unverified',
+      detectedType: fallbackType,
+      preferProxy: isHttpOnly || hasCustomHeaders,
+    };
+    await cache.set(cacheKey, result, 20);
+    return result;
+  }
+}
+
 export async function getMatches(): Promise<Match[]> {
   const cache = getCacheManager();
-  return cache.swr('all_matches', async () => {
+  return cache.swr('all_matches_v2', async () => {
     const results = await Promise.allSettled(providers.map(p => p.fetchMatches()));
-    
+
     const allMatches: Match[] = [];
     for (const r of results) {
       if (r.status === 'fulfilled') {
@@ -53,7 +226,6 @@ export async function getMatches(): Promise<Match[]> {
         if (usedIndices.has(j)) continue;
         const candidate = allMatches[j];
 
-        // Check if fixtures are genuinely the same: same ID, or matching teams within similar timeframe / tournament
         const timeDiffHours = Math.abs((base.timestamp || 0) - (candidate.timestamp || 0)) / (1000 * 60 * 60);
         const baseTourn = (base.tournament || '').toLowerCase();
         const candTourn = (candidate.tournament || '').toLowerCase();
@@ -64,7 +236,6 @@ export async function getMatches(): Promise<Match[]> {
 
         if (isSameFixture) {
           usedIndices.add(j);
-          // Merge metadata
           if (candidate.status === 'live') base.status = 'live';
           if (!base.homeTeam.badge && candidate.homeTeam.badge) base.homeTeam.badge = candidate.homeTeam.badge;
           if (!base.awayTeam.badge && candidate.awayTeam.badge) base.awayTeam.badge = candidate.awayTeam.badge;
@@ -94,12 +265,12 @@ export async function getMatches(): Promise<Match[]> {
     const enrichedList = await enrichMatchesWithLiveScores(mergedList);
 
     // Save full list (including finished) to cache for direct match lookup
-    await cache.set('all_matches_full', enrichedList, 180);
+    await cache.set('all_matches_full_v2', enrichedList, 60);
 
     // Filter for active fixtures (live and upcoming) for listings
     const activeMatches = enrichedList.filter(m => m.status === 'live' || m.status === 'upcoming');
 
-    // Sort: Live matches first (by prestige priority, then streams, then kickoff), then upcoming (by kickoff, then priority)
+    // Sort: Live matches first (by prestige priority, then streams, then kickoff), then upcoming
     activeMatches.sort((a, b) => {
       if (a.status === 'live' && b.status !== 'live') return -1;
       if (b.status === 'live' && a.status !== 'live') return 1;
@@ -112,7 +283,6 @@ export async function getMatches(): Promise<Match[]> {
         return a.timestamp - b.timestamp;
       }
 
-      // Upcoming fixtures
       if (Math.abs(a.timestamp - b.timestamp) > 30 * 60 * 1000) {
         return a.timestamp - b.timestamp;
       }
@@ -121,7 +291,7 @@ export async function getMatches(): Promise<Match[]> {
     });
 
     return activeMatches;
-  }, 60);
+  }, 30);
 }
 
 export async function getLiveMatches(): Promise<Match[]> {
@@ -131,19 +301,68 @@ export async function getLiveMatches(): Promise<Match[]> {
 
 export async function getMatchDetails(matchId: string): Promise<Match | null> {
   const cache = getCacheManager();
-  const fullList = await cache.get<Match[]>('all_matches_full');
+  let fullList = await cache.get<Match[]>('all_matches_full_v2');
+  if (!fullList || fullList.length === 0) {
+    await getMatches();
+    fullList = await cache.get<Match[]>('all_matches_full_v2');
+  }
   const matches = fullList && fullList.length > 0 ? fullList : await getMatches();
 
   const cleanId = matchId.replace(/^(streamed-|cdnlive-|sportsdata-|espn-)/, '');
-  const found = matches.find(m => 
-    m.id === matchId || 
-    m.id === cleanId || 
+  const found = matches.find(m =>
+    m.id === matchId ||
+    m.id === cleanId ||
     m.id.endsWith(cleanId) ||
     m.id.includes(cleanId)
   );
   if (found) return found;
 
   return null;
+}
+
+export function rankResolvedChannels(channels: Channel[]): Channel[] {
+  const healthOrder: Record<StreamHealth, number> = {
+    live: 0,
+    unverified: 1,
+    placeholder: 2,
+    dead: 3,
+  };
+  const typeOrder: Record<StreamType, number> = {
+    dash: 0,
+    hls: 0,
+    mp4: 1,
+    flv: 2,
+    iframe: 3,
+  };
+  const qualityOrder: Record<string, number> = {
+    FHD: 0,
+    '1080p': 0,
+    HD: 1,
+    '720p': 1,
+    SD: 2,
+  };
+
+  return [...channels].sort((a, b) => {
+    const aHealth = healthOrder[a.health || 'unverified'];
+    const bHealth = healthOrder[b.health || 'unverified'];
+    if (aHealth !== bHealth) return aHealth - bHealth;
+
+    // Prefer direct CORS-enabled HTTPS streams over proxied streams when both are equally healthy
+    const aProxy = a.preferProxy ? 1 : 0;
+    const bProxy = b.preferProxy ? 1 : 0;
+    if (aProxy !== bProxy) return aProxy - bProxy;
+
+    // Prefer official premium broadcasters
+    const aPrem = PREMIUM_NETWORK_REGEX.test(a.name || '') ? 0 : 1;
+    const bPrem = PREMIUM_NETWORK_REGEX.test(b.name || '') ? 0 : 1;
+    if (aPrem !== bPrem) return aPrem - bPrem;
+
+    const aType = typeOrder[a.streamType || 'iframe'];
+    const bType = typeOrder[b.streamType || 'iframe'];
+    if (aType !== bType) return aType - bType;
+
+    return (qualityOrder[a.quality || 'SD'] ?? 2) - (qualityOrder[b.quality || 'SD'] ?? 2);
+  });
 }
 
 export async function resolveAllStreams(
@@ -154,7 +373,7 @@ export async function resolveAllStreams(
   preFetchedMatch: Match | null = null
 ): Promise<{ url: string; proxiedUrl: string; channels: Channel[]; serverCount: number }> {
   const cache = getCacheManager();
-  const cacheKey = `streams_${matchId}`;
+  const cacheKey = `streams_v2_${matchId}`;
 
   return cache.swr(cacheKey, async () => {
     const resolveTasks = providers.map(async provider => {
@@ -175,61 +394,102 @@ export async function resolveAllStreams(
       }
     }
 
-    // Filter out any idle, dead, or watchfooty servers
-    const filteredServers = allServers.filter(s => 
-      s.url && 
-      !s.url.toLowerCase().includes('watchfooty') && 
-      !s.name?.toLowerCase().includes('watchfooty') &&
-      !s.url.toLowerCase().includes('v3.cdnlive.tv')
-    );
+    // Deduplicate and sanitize candidate URLs
+    const seenUrls = new Set<string>();
+    const candidateServers: Channel[] = [];
+    for (const s of allServers) {
+      const cleanUrl = sanitizeStreamUrl(s.url);
+      if (!cleanUrl) continue;
+      const lower = cleanUrl.toLowerCase();
+      if (
+        lower.includes('watchfooty') ||
+        s.name?.toLowerCase().includes('watchfooty') ||
+        lower.includes('v3.cdnlive.tv')
+      ) {
+        continue;
+      }
+      if (seenUrls.has(cleanUrl)) continue;
+      seenUrls.add(cleanUrl);
+      candidateServers.push({
+        ...s,
+        url: cleanUrl,
+        streamType: s.streamType || detectStreamTypeFromUrl(cleanUrl),
+        isPlaceholder: s.isPlaceholder ?? isPlaceholderStreamUrl(cleanUrl),
+      });
+    }
 
-    if (filteredServers.length === 0) {
+    if (candidateServers.length === 0) {
       throw new Error('No streams available from any provider');
     }
 
-    const qualityOrder: Record<string, number> = { 'FHD': 0, 'HD': 0, '1080p': 0, '720p': 1, 'SD': 2 };
-    filteredServers.sort((a, b) => {
-      const aUrl = (a.url || '').toLowerCase();
-      const bUrl = (b.url || '').toLowerCase();
-      const aName = (a.name || '').toUpperCase();
-      const bName = (b.name || '').toUpperCase();
+    // Probe candidate streams in parallel (bounded to avoid Cloudflare Workers subrequest limits)
+    const toProbe = candidateServers.slice(0, MAX_CONCURRENT_PROBES);
+    const unprobed = candidateServers.slice(MAX_CONCURRENT_PROBES);
 
-      const aIsAd = aUrl.includes('genoads');
-      const bIsAd = bUrl.includes('genoads');
-      if (aIsAd && !bIsAd) return 1;
-      if (!aIsAd && bIsAd) return -1;
+    const probeResults = await Promise.all(toProbe.map(ch => probeStreamHealth(ch)));
 
-      const aIsPremium = /SKY|FUBO|BEIN|PARAMOUNT|TNT|SUPERSPORT|DAZN|CANAL|OPTUS|PREMIER/.test(aName);
-      const bIsPremium = /SKY|FUBO|BEIN|PARAMOUNT|TNT|SUPERSPORT|DAZN|CANAL|OPTUS|PREMIER/.test(bName);
-      if (aIsPremium && !bIsPremium) return -1;
-      if (!aIsPremium && bIsPremium) return 1;
-
-      const aHls = aUrl.includes('.m3u8') ? 0 : 1;
-      const bHls = bUrl.includes('.m3u8') ? 0 : 1;
-      if (aHls !== bHls) return aHls - bHls;
-      return (qualityOrder[a.quality || 'SD'] || 2) - (qualityOrder[b.quality || 'SD'] || 2);
-    });
-
-    const seenUrls = new Set<string>();
-    const uniqueServers: Channel[] = [];
-    let serverIndex = 1;
-
-    for (const server of filteredServers) {
-      if (server.url && !seenUrls.has(server.url)) {
-        seenUrls.add(server.url);
-        uniqueServers.push({
+    const enrichedServers: Channel[] = [
+      ...toProbe.map((server, idx) => {
+        const probe = probeResults[idx];
+        const streamType = probe.detectedType;
+        const proxyUrl = streamType !== 'iframe' ? createSignedProxyUrl(server.url, server.headers) : undefined;
+        const dashProxyBase = streamType === 'dash' ? createOriginScopedProxyBase(server.url, server.headers) : undefined;
+        return {
           ...server,
-          name: server.name || `82 Server ${serverIndex++}`,
-          proxiedUrl: getStreamRedirectUrl(server.url),
-        });
-      }
+          name: server.name || `82 Server ${idx + 1}`,
+          streamType,
+          health: probe.health,
+          preferProxy: probe.preferProxy,
+          isPlaceholder: probe.health === 'placeholder' || server.isPlaceholder,
+          proxyUrl,
+          dashProxyBase,
+          proxiedUrl: probe.preferProxy && proxyUrl ? proxyUrl : getStreamRedirectUrl(server.url),
+        };
+      }),
+      ...unprobed.map((server, idx) => {
+        const streamType = server.streamType || detectStreamTypeFromUrl(server.url);
+        const preferProxy = server.url.startsWith('http://') || Boolean(server.headers && Object.keys(server.headers).length > 0);
+        const proxyUrl = streamType !== 'iframe' ? createSignedProxyUrl(server.url, server.headers) : undefined;
+        const dashProxyBase = streamType === 'dash' ? createOriginScopedProxyBase(server.url, server.headers) : undefined;
+        return {
+          ...server,
+          name: server.name || `82 Server ${toProbe.length + idx + 1}`,
+          streamType,
+          health: (server.isPlaceholder ? 'placeholder' : 'unverified') as StreamHealth,
+          preferProxy,
+          proxyUrl,
+          dashProxyBase,
+          proxiedUrl: preferProxy && proxyUrl ? proxyUrl : getStreamRedirectUrl(server.url),
+        };
+      }),
+    ];
+
+    const ranked = rankResolvedChannels(enrichedServers);
+
+    // Filter out confirmed-dead & placeholder servers whenever verified live streams are available
+    const liveServers = ranked.filter(s => s.health === 'live');
+    const unverifiedServers = ranked.filter(s => s.health === 'unverified');
+    const nonDeadServers = ranked.filter(s => s.health !== 'dead');
+
+    let finalServers: Channel[];
+    if (liveServers.length > 0) {
+      finalServers = [...liveServers, ...unverifiedServers.slice(0, 4)];
+    } else if (nonDeadServers.length > 0) {
+      finalServers = nonDeadServers;
+    } else {
+      // Fallback: if server IP was blocked for all streams, still expose candidates so browser IP can try
+      finalServers = ranked;
     }
 
+    const primary = finalServers[0];
+    const effectiveDefaultUrl =
+      primary.preferProxy && primary.proxyUrl ? primary.proxyUrl : primary.url;
+
     return {
-      url: uniqueServers[0].url,
-      proxiedUrl: uniqueServers[0].proxiedUrl || getStreamRedirectUrl(uniqueServers[0].url),
-      channels: uniqueServers,
-      serverCount: uniqueServers.length,
+      url: primary.url,
+      proxiedUrl: effectiveDefaultUrl,
+      channels: finalServers,
+      serverCount: finalServers.length,
     };
-  }, 10);
+  }, 20);
 }
